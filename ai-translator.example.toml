@@ -14,7 +14,7 @@ num_ctx = 8192
 name = "qwen3:8b"
 
 [models.mistral]
-name = "mistral:latest"
+name = "ministral-3:8b"
 
 [models.gemma]
 name = "gemma3:4b"

@@ -1208,6 +1208,7 @@ def translate_document(
     book: str | None = typer.Option(None, "--book", help="Limit scripture translation to this book title"),
     chapter: int | None = typer.Option(None, "--chapter", min=1,
                                        help="Limit scripture translation to this chapter (requires --book)"),
+    chapter_map: Path | None = typer.Option(None, "--chapter-map", help="Source-only chapter reference JSON"),
     models: str | None = typer.Option(None, "--models", help="Comma-separated configured aliases or Ollama tags"),
     config_file: Path = typer.Option(Path("ai-translator.toml"), "--config", "-c"),
     chunk_limit: int | None = typer.Option(None, "--limit", min=1,
@@ -1224,6 +1225,21 @@ def translate_document(
             parsed_document_id = UUID(document_id)
         except ValueError as exc:
             raise TranslationError("document_id must be a document UUID") from exc
+        references = None
+        if chapter_map is not None:
+            try:
+                payload = json.loads(chapter_map.read_text(encoding="utf-8"))
+                references = payload["by_key"]
+                if payload["document_id"] != str(parsed_document_id):
+                    raise ValueError("Chapter map does not match the source document")
+                if not isinstance(references, dict) or any(
+                    not isinstance(entry, dict) or not isinstance(entry.get("mentions", []), list)
+                    or any(not isinstance(mention, dict) for mention in entry.get("mentions", []))
+                    for entry in references.values()
+                ):
+                    raise ValueError("Chapter map entries must contain lists of reference objects")
+            except (KeyError, TypeError, OSError, ValueError) as exc:
+                raise TranslationError(f"Cannot use chapter map {chapter_map}: {exc}") from exc
         engine = make_engine(database)
         session = make_session_factory(engine)()
         try:
@@ -1239,6 +1255,7 @@ def translate_document(
                 target_reading_level=reading_level,
                 book=book,
                 chapter=chapter,
+                chapter_reference_map=references,
                 progress_callback=(lambda message: typer.echo(message, err=True)) if verbose else None,
             )
         finally:

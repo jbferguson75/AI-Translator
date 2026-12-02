@@ -8,13 +8,16 @@ from sqlalchemy.orm import Session
 
 from ai_translator.db.base import Base
 from ai_translator.db.models import (
-    Chunk, Document, Glossary, GlossaryEntry, ModelRun, Project,
+    Chunk, Document, EvaluationResult, Glossary, GlossaryEntry, ModelRun, Project,
     PromptVersion, Translation, TranslationMemory, TranslationSegment,
     TranslationVersion,
 )
+from ai_translator.evaluation.config import EvaluationConfig, EvaluatorModel
+from ai_translator.evaluation.service import EvaluationService
 from ai_translator.translation.config import ModelConfig, TranslationConfig
 from ai_translator.translation.errors import OllamaError, TranslationConfigurationError
 from ai_translator.translation.ollama import Generation, OllamaClient
+from ai_translator.translation.reporting import comparison_report
 from ai_translator.translation.service import TranslationService
 
 
@@ -38,7 +41,7 @@ def translation_db():
     session.flush()
     chunk = Chunk(document_id=document.id, stable_key="1:1:1", ordinal=1,
                   source_text="  In the beginning  ", source_hash="b" * 64,
-                  locator={"reference": "Book 1:1"})
+                  locator={"reference": "Book 1:1", "book": "1 Nephi", "chapter": 1, "verse": 1})
     session.add(chunk)
     session.commit()
     yield session, project, document, chunk
@@ -79,6 +82,106 @@ class FakeOllama:
         if model == self.fail_model:
             raise OllamaError("model unavailable")
         return Generation(model, f"{model} translation", "2026-11-23T00:00:00Z", 100, 12, 5)
+
+
+def test_evaluation_saves_later_batch_after_invalid_output(translation_db):
+    session, _project, document, _chunk = translation_db
+    session.add(Chunk(document_id=document.id, stable_key="1:1:2", ordinal=2,
+                      source_text="The next verse.", source_hash="c" * 64))
+    session.commit()
+    version = TranslationService(session, FakeOllama()).translate_document(
+        document_id=document.id, target_locale="es", config=make_config(), model_selection=["qwen"],
+    )[0]
+
+    class EvaluatorClient(FakeOllama):
+        def generate(self, *, model, prompt, options=None, format=None):
+            assert format["required"] == [
+                "score", "confidence", "reasoning", "strengths", "issues", "recommendations",
+            ]
+            assert format["properties"]["score"]["maximum"] == 100
+            assert format["properties"]["confidence"]["maximum"] == 1
+            response = json.dumps({
+                "score": 85,
+                "confidence": 80 if "1:1:1" in prompt else 0.8,
+                "reasoning": "Meaning is mostly preserved.",
+                "strengths": [],
+                "issues": [],
+                "recommendations": [],
+            })
+            return Generation(model, response, None, None, None, None)
+
+    client = EvaluatorClient()
+    config = EvaluationConfig(
+        base_url=client.base_url, timeout_seconds=1,
+        evaluator_models={"qwen": EvaluatorModel("qwen", "qwen3:8b")},
+        candidate_models=("qwen",), plugin_ids=("fidelity",), batch_size=1,
+    )
+    candidate, = EvaluationService(session, client).evaluate_translation_version(
+        translation_version_id=version.version_id, config=config,
+    )
+
+    assert candidate.status == "partial"
+    assert "1:1:1" in candidate.error
+    assert "confidence" in candidate.error
+    assert candidate.score == 85
+    result = session.scalar(select(EvaluationResult))
+    assert result.scope_key == "partial"
+    assert result.evidence["segment_keys"] == ["1:1:2"]
+    assert result.evidence["batch_results"][0]["segment_keys"] == ["1:1:2"]
+
+
+def test_comparison_shows_each_judge_and_scores_shared_evidence(translation_db):
+    session, _project, document, _chunk = translation_db
+    first, second = TranslationService(session, FakeOllama()).translate_document(
+        document_id=document.id, target_locale="es", config=make_config(),
+        model_selection=["qwen", "gemma"],
+    )
+
+    class EvaluatorClient(FakeOllama):
+        def generate(self, *, model, prompt, options=None, format=None):
+            return Generation(model, json.dumps({
+                "score": 60 if model == "qwen3:8b" else 100,
+                "confidence": 0.9, "reasoning": "Test evaluation.",
+            }), None, None, None, None)
+
+    client = EvaluatorClient()
+    config = EvaluationConfig(
+        base_url=client.base_url, timeout_seconds=1,
+        evaluator_models={alias: EvaluatorModel(alias, name) for alias, name in [
+            ("qwen", "qwen3:8b"), ("gemma", "gemma3:4b"),
+        ]},
+        candidate_models=("qwen", "gemma"), plugin_ids=("fidelity",),
+    )
+    service = EvaluationService(session, client)
+    service.evaluate_translation_version(translation_version_id=first.version_id, config=config)
+    service.evaluate_translation_version(translation_version_id=second.version_id, config=config,
+                                          model_selection=["qwen"])
+    a, b = comparison_report(session, [first.version_id, second.version_id])["candidates"]
+    assert {item["judge"] for item in a["evaluations"]["fidelity"]} == {"qwen3:8b", "gemma3:4b"}
+    assert a["categories"]["fidelity"]["judges"] == ["qwen3:8b"]
+    assert a["overall_score"] == b["overall_score"] == 60
+
+
+def test_scripture_simplification_uses_only_neighbors_in_same_chapter(translation_db):
+    session, _project, document, _first = translation_db
+    for ordinal, chapter, key, source in [
+        (2, 1, "1:1:2", "A nearby verse."),
+        (3, 2, "1:2:1", "A different chapter."),
+    ]:
+        session.add(Chunk(document_id=document.id, stable_key=key, ordinal=ordinal,
+                          source_text=source, source_hash="c" * 64,
+                          locator={"book": "1 Nephi", "chapter": chapter, "verse": ordinal}))
+    session.commit()
+    client = FakeOllama()
+    TranslationService(session, client).translate_document(
+        document_id=document.id, target_locale="en", model_selection=["qwen"],
+        config=make_config(target_locale="en", task_kind="simplification", target_reading_level="4th grade"),
+    )
+    first_prompt, second_prompt, third_prompt = [item[1] for item in client.prompts]
+    assert '"narrator": "Nephi"' in first_prompt
+    assert "A nearby verse." in first_prompt
+    assert "A different chapter." not in second_prompt
+    assert "A nearby verse." not in third_prompt
 
 
 def test_multiple_models_create_distinct_immutable_candidates(translation_db):

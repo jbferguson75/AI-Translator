@@ -5,12 +5,15 @@ timeout_seconds = 600
 [evaluation]
 plugins = ["fidelity", "readability", "consistency"]
 candidate_models = ["qwen", "mistral", "gemma"]
-batch_size = 10
+batch_size = 3
 temperature = 0.0
 num_ctx = 8192
 
 [evaluator_models.qwen]
-name = "qwen3:8b"
+name = "qwen3.5:4b"
+
+[evaluator_models.qwen.options]
+think = false
 
 [evaluator_models.mistral]
 name = "mistral:latest"

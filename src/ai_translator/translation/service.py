@@ -27,6 +27,7 @@ from .config import ModelConfig, TranslationConfig
 from .errors import OllamaError, TranslationError
 from .ollama import Generation, OllamaClient
 from .prompts import PromptTemplateManager, sha256_text
+from .verse_context import verse_contexts
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +88,8 @@ class TranslationService:
         target_reading_level: str | None = None,
         book: str | None = None,
         chapter: int | None = None,
+        verse_numbers: set[int] | None = None,
+        chapter_reference_map: dict[str, dict[str, Any]] | None = None,
         based_on_translation_version_id: UUID | None = None,
         progress_callback: Callable[[str], None] | None = None,
     ) -> list[CandidateResult]:
@@ -98,6 +101,8 @@ class TranslationService:
             raise TranslationError("Chapter number must be a positive integer")
         if chapter is not None and not book:
             raise TranslationError("Pass --book when selecting a chapter")
+        if verse_numbers is not None and (chapter is None or not verse_numbers or min(verse_numbers) < 1):
+            raise TranslationError("Select a chapter and at least one positive verse number")
         models = config.resolve_models(model_selection)
         resolved_task_kind = task_kind or config.task_kind
         resolved_reading_level = (target_reading_level if target_reading_level is not None
@@ -133,6 +138,14 @@ class TranslationService:
                 raise TranslationError(f"Chapter {chapter} of {book!r} has no source chunks")
             scope_label = f"{book} {chapter}"
             scope_kind = "chapter"
+        source_context = (verse_contexts(source_chunks, chapter_reference_map)
+                          if document.domain == "scripture" else {})
+        if verse_numbers is not None:
+            source_chunks = [chunk for chunk in source_chunks
+                             if (chunk.locator or {}).get("verse") in verse_numbers]
+            missing = verse_numbers - {(chunk.locator or {}).get("verse") for chunk in source_chunks}
+            if missing:
+                raise TranslationError(f"Verses not found in {scope_label}: {', '.join(map(str, sorted(missing)))}")
         scope_chunk_count = len(source_chunks)
         if chunk_limit is not None:
             source_chunks = source_chunks[:chunk_limit]
@@ -188,6 +201,10 @@ class TranslationService:
             chunks=chunks, project_id=project_id, source_locale=source_locale,
             target_locale=target_locale,
         )
+        for chunk in chunks:
+            contexts[chunk.id]["source_context"] = source_context.get(chunk.id, "{}")
+            if chapter_reference_map is not None:
+                contexts[chunk.id]["chapter_reference"] = chapter_reference_map.get(chunk.stable_key, {})
         glossary_count = len({item["id"] for context in contexts.values() for item in context["glossary"]})
         memory_count = len({item["id"] for context in contexts.values() for item in context["memories"]})
         self._report(progress_callback,
@@ -279,6 +296,7 @@ class TranslationService:
                 "translation_memory": self._format_memories(context["memories"]),
                 "locator": json.dumps(chunk.locator, ensure_ascii=False, sort_keys=True),
                 "source_text": chunk.source_text,
+                "source_context": context["source_context"],
             })
             prompt_hash = sha256_text(rendered)
             prompt_manifest.append({
@@ -376,6 +394,10 @@ class TranslationService:
                 "complete_scope": len(outputs) == scope_chunk_count,
                 "complete_document": len(outputs) == document_chunk_count,
                 "chunks": prompt_manifest,
+                "chapter_reference_map": {
+                    chunk.stable_key: contexts[chunk.id]["chapter_reference"]
+                    for chunk in chunks if "chapter_reference" in contexts[chunk.id]
+                },
                 "error": error,
             },
         )

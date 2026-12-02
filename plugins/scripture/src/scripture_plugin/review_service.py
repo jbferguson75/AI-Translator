@@ -322,6 +322,7 @@ class HierarchicalReviewService:
         if config.num_ctx is not None:
             options["num_ctx"] = config.num_ctx
         options.update(model.options)
+        response_format = getattr(plugin, "output_schema", "json")
         completed: list[tuple[tuple[EvaluationSegment, ...], EvaluationOutput, str, Generation]] = []
         failures: list[str] = []
         prompts_manifest: list[dict[str, object]] = []
@@ -342,7 +343,7 @@ class HierarchicalReviewService:
                                          "source_hashes": [self._hash(item.source_text) for item in batch],
                                          "translation_hashes": [self._hash(item.target_text) for item in batch]})
                 generation = self.client.generate(model=model.model_name, prompt=rendered,
-                                                  options=options, format="json")
+                                                  options=options, format=response_format)
                 output = plugin.parse_output(generation.response)
                 completed.append((batch, output, rendered_hash, generation))
             except Exception as exc:
@@ -351,7 +352,7 @@ class HierarchicalReviewService:
         status = "completed" if len(completed) == len(batches) else "partial" if completed else "failed"
         merged = self._merge(completed) if completed else None
         digest = self._model_digest(model.model_name)
-        runtime = {"base_url": self.client.base_url, "endpoint": "/api/generate", "format": "json",
+        runtime = {"base_url": self.client.base_url, "endpoint": "/api/generate", "format": response_format,
                    "model_alias": model.alias, "review_run_id": str(run_id), "error": failures[0] if failures else None,
                    "model_digest_available": digest is not None,
                    "responses": [{"model": response.model, "created_at": response.created_at,

@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from ai_translator.db.base import Base
 from ai_translator.db.models import Document, Project, Translation, TranslationVersion, TranslationVersionParent
 from ai_translator.translation.iteration import has_converged
+from ai_translator.translation.refinement import TranslationRefinementService
 from ai_translator.translation.reporting import lineage_report
 from ai_translator.evaluation.plugins import FidelityEvaluator
 
@@ -33,6 +34,35 @@ def test_evaluator_parses_structured_feedback_and_legacy_issue_strings():
         "issues": ["An adjective was omitted"], "recommendations": [],
     }))
     assert legacy.issue_details[0]["description"] == "An adjective was omitted"
+
+
+def test_refinement_prompt_compacts_machine_feedback_by_candidate():
+    machine_feedback = {
+        "category": "fidelity",
+        "recommendations": ["Restore the place name."],
+        "detected_issues": ["Restore the place name." + " Additional evidence." * 80],
+        "strengths": [],
+        "reasoning": "Long reasoning. " * 200,
+        "evaluation_result_ids": ["saved-result-id"],
+    }
+    human_review = {
+        "translation_version_id": "candidate-2", "category": "human_review",
+        "source": "human_review", "correction": "Keep the original name.",
+    }
+    rendered = TranslationRefinementService._render_feedback([
+        {**machine_feedback, "translation_version_id": "candidate-1"},
+        {**machine_feedback, "translation_version_id": "candidate-2"},
+        human_review,
+    ], num_ctx=512)
+
+    feedback = json.loads(rendered)
+    assert set(feedback) == {"candidate-1", "candidate-2"}
+    finding, = feedback["candidate-1"]
+    assert finding["category"] == "fidelity"
+    assert finding["finding"].startswith("Restore the place name.")
+    assert len(finding["finding"]) <= 512 // 3 + 1
+    assert "saved-result-id" not in rendered
+    assert feedback["candidate-2"][1] == human_review
 
 
 def test_lineage_report_follows_all_synthesis_candidates():

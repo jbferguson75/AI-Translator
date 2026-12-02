@@ -32,6 +32,7 @@ from .config import ModelConfig, TranslationConfig
 from .errors import OllamaError, TranslationError
 from .ollama import Generation, OllamaClient
 from .prompts import PromptTemplateManager, sha256_text
+from .verse_context import verse_contexts
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,13 +77,28 @@ class TranslationRefinementService:
         config: TranslationConfig,
         model_selection: list[str] | tuple[str, ...] | None = None,
         progress_callback: Callable[[str], None] | None = None,
+        repair_keys: set[str] | None = None,
+        repair_notes: dict[str, list[str]] | None = None,
     ) -> list[RefinementCandidateResult]:
         """Revise one candidate using its own saved evaluator results."""
         version = self._require_version(translation_version_id)
         translation = version.translation
         segments = self._load_segments([version])
         feedback, eval_version_ids = self._load_feedback([version])
-        self._require_complete_feedback([version], segments, feedback)
+        selected = segments if repair_keys is None else [
+            segment for segment in segments if segment.chunk.stable_key in repair_keys
+        ]
+        if repair_keys is not None and (not selected or len(selected) != len(repair_keys)):
+            raise TranslationError("Repair keys must identify existing segments in the candidate")
+        self._require_complete_feedback([version], selected, feedback)
+        if repair_notes:
+            if repair_keys is None or not repair_notes.keys() <= repair_keys:
+                raise TranslationError("Repair notes must correspond to selected repair keys")
+            for key, notes in repair_notes.items():
+                feedback[(version.id, key)].insert(0, {
+                    "source": "verified_repair_notes", "translation_version_id": str(version.id),
+                    "findings": notes,
+                })
         models = config.resolve_models(model_selection)
         return self._generate(
             operation="refinement",
@@ -94,6 +110,7 @@ class TranslationRefinementService:
             models=models,
             config=config,
             progress_callback=progress_callback,
+            repair_keys=repair_keys,
         )
 
     def synthesize_versions(
@@ -141,6 +158,7 @@ class TranslationRefinementService:
         models: tuple[ModelConfig, ...],
         config: TranslationConfig,
         progress_callback: Callable[[str], None] | None,
+        repair_keys: set[str] | None = None,
     ) -> list[RefinementCandidateResult]:
         document = translation.document
         prompt_text, prompt_key = self._load_prompt(operation, document.domain)
@@ -148,6 +166,18 @@ class TranslationRefinementService:
         prompt_version_id = prompt_version.id
         prompt_hash = prompt_version.content_hash
         contexts = self._build_contexts(translation, segments)
+        reference_map = {}
+        conflicts = set()
+        for version in versions:
+            for key, entry in (version.run_manifest or {}).get("chapter_reference_map", {}).items():
+                if key in reference_map and reference_map[key] != entry:
+                    conflicts.add(key)
+                reference_map[key] = entry
+        for key in conflicts:
+            reference_map[key] = {"mentions": [{"referent": "", "status": "conflicting_source_references"}]}
+        source_context = verse_contexts([segment.chunk for segment in segments], reference_map or None)
+        for segment in segments:
+            contexts[segment.chunk.id]["chapter_reference"] = reference_map.get(segment.chunk.stable_key)
         # Save the prompt snapshot and release the database transaction before
         # waiting on Ollama. Every output is then committed independently.
         self.session.commit()
@@ -185,6 +215,8 @@ class TranslationRefinementService:
                 prompt_hash=prompt_hash,
                 digest=digests.get(model.model_name),
                 progress_callback=progress_callback,
+                source_context=source_context,
+                repair_keys=repair_keys,
             ))
         return outputs
 
@@ -208,6 +240,8 @@ class TranslationRefinementService:
         prompt_hash: str,
         digest: str | None,
         progress_callback: Callable[[str], None] | None,
+        source_context: dict,
+        repair_keys: set[str] | None,
     ) -> RefinementCandidateResult:
         options: dict[str, Any] = {"temperature": config.temperature}
         if config.num_ctx is not None:
@@ -225,6 +259,10 @@ class TranslationRefinementService:
 
         for index, segment in enumerate(segments, start=1):
             chunk = segment.chunk
+            if repair_keys is not None and chunk.stable_key not in repair_keys:
+                copied = Generation(model.model_name, segment.targets[versions[0].id], None, None, None, None)
+                generated.append((segment, copied, "", {}))
+                continue
             feedback_items = self._feedback_for_segment(segment, versions, feedback)
             candidate_texts = [
                 {"translation_version_id": str(version.id),
@@ -248,9 +286,10 @@ class TranslationRefinementService:
                 }, ensure_ascii=False, sort_keys=True),
                 "locator": json.dumps(chunk.locator or {}, ensure_ascii=False, sort_keys=True),
                 "source_text": segment.source_text,
+                "source_context": source_context.get(chunk.id, "{}"),
                 "candidate_text": candidate_texts[0]["text"] if candidate_texts else "",
                 "candidate_translations": json.dumps(candidate_texts, ensure_ascii=False, sort_keys=True),
-                "evaluation_feedback": json.dumps(feedback_items, ensure_ascii=False, sort_keys=True),
+                "evaluation_feedback": self._render_feedback(feedback_items, options.get("num_ctx")),
                 "glossary_terms": json.dumps(contexts[chunk.id]["glossary"], ensure_ascii=False, sort_keys=True),
                 "translation_memory": json.dumps(contexts[chunk.id]["memories"], ensure_ascii=False, sort_keys=True),
             }
@@ -269,8 +308,12 @@ class TranslationRefinementService:
                     for version_id, target in segment.targets.items()
                 },
                 "evaluation_result_ids": sorted({
-                    result_id for item in feedback_items for result_id in item["evaluation_result_ids"]
+                    result_id for item in feedback_items for result_id in item.get("evaluation_result_ids", [])
                 }),
+                "verified_repair_notes": [
+                    note for item in feedback_items if item.get("source") == "verified_repair_notes"
+                    for note in item["findings"]
+                ],
                 "rendered_prompt_hash": prompt_hash_for_chunk,
                 "glossary_snapshot": contexts[chunk.id]["glossary"],
                 "translation_memory_snapshot": contexts[chunk.id]["memories"],
@@ -375,6 +418,11 @@ class TranslationRefinementService:
                 "completed_chunk_count": len(generated),
                 "complete": len(generated) == len(segments),
                 "chunks": attempted_prompts,
+                "chapter_reference_map": {
+                    segment.chunk.stable_key: contexts[segment.chunk.id]["chapter_reference"]
+                    for segment in segments if contexts[segment.chunk.id]["chapter_reference"] is not None
+                },
+                "repair_keys": sorted(repair_keys) if repair_keys is not None else None,
                 "error": error,
             },
         )
@@ -389,13 +437,15 @@ class TranslationRefinementService:
             ))
         glossary_usage: dict[UUID, set[str]] = defaultdict(set)
         memory_usage: dict[UUID, set[str]] = defaultdict(set)
-        for segment, generation, _prompt_hash, _audit in generated:
+        for segment, generation, _prompt_hash, audit in generated:
             self.session.add(TranslationSegment(
                 translation_version_id=version.id,
                 chunk_id=segment.chunk.id,
                 target_text=generation.response,
                 target_hash=sha256_text(generation.response),
             ))
+            if not audit:
+                continue
             reference = f"{translation.document_id}:{segment.chunk.stable_key}"
             for item in contexts[segment.chunk.id]["glossary"]:
                 glossary_usage[UUID(str(item["id"]))].add(reference)
@@ -537,6 +587,7 @@ class TranslationRefinementService:
                 continue
             feedback[(input_version_id, stable_key)].append({
                 "source": "human_review", "category": "human_review", "reviewer": review.reviewer,
+                "translation_version_id": str(input_version_id),
                 "status": review.status, "review_notes": review.review_notes or review.comment,
                 "correction": review.correction, "proposed_text": review.proposed_text,
                 "override_reason": review.override_reason,
@@ -547,7 +598,7 @@ class TranslationRefinementService:
                 "No completed evaluation feedback found for the input version(s); run evaluation first"
             )
         for values in feedback.values():
-            values.sort(key=lambda item: (item["category"], item["evaluator_model"]))
+            values.sort(key=lambda item: (item["category"], item.get("evaluator_model", "")))
         return feedback, evaluation_version_ids
 
     @staticmethod
@@ -612,6 +663,29 @@ class TranslationRefinementService:
         for version in versions:
             result.extend(feedback.get((version.id, segment.chunk.stable_key), []))
         return result
+
+    @staticmethod
+    def _render_feedback(items: list[dict[str, Any]], num_ctx: int | None) -> str:
+        # Give machine findings a shared budget to leave room for the source
+        # and candidate texts on models with a small context window.
+        characters_per_item = min(350, (num_ctx or 4096) // max(1, len(items)))
+        by_candidate: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for item in items:
+            version_id = item["translation_version_id"]
+            if item.get("source") in {"human_review", "verified_repair_notes"}:
+                by_candidate[version_id].append(item)
+                continue
+            findings = dict.fromkeys([
+                *(item["recommendations"] or []),
+                *(item["detected_issues"] or []),
+                *(item["strengths"] or []),
+            ])
+            text = " ".join(findings) or item["reasoning"] or ""
+            if len(text) > characters_per_item:
+                prefix = text[:characters_per_item]
+                text = (prefix.rpartition(" ")[0] or prefix) + "…"
+            by_candidate[version_id].append({"category": item["category"], "finding": text})
+        return json.dumps(by_candidate, ensure_ascii=False, separators=(",", ":"))
 
     def _build_contexts(self, translation: Translation, segments: list[_InputSegment]):
         document = translation.document

@@ -30,7 +30,11 @@ class OllamaClient:
                  format: str | dict[str, Any] | None = None) -> Generation:
         payload: dict[str, Any] = {"model": model, "prompt": prompt, "stream": False}
         if options:
-            payload["options"] = options
+            generation_options = dict(options)
+            if "think" in generation_options:
+                payload["think"] = generation_options.pop("think")
+            if generation_options:
+                payload["options"] = generation_options
         if format is not None:
             payload["format"] = format
         data = self._request("POST", "/api/generate", payload)

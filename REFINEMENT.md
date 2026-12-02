@@ -19,7 +19,9 @@ ai-translator refine TRANSLATION_VERSION_UUID \
   --verbose
 ```
 
-The revision prompt includes source text, the selected candidate, the latest stored results by evaluation category and evaluator model, applicable glossary entries, approved translation-memory matches, and the translation task's reading level. The service rejects missing feedback for any input segment rather than silently revising without evaluation.
+The revision prompt includes source text, the selected candidate, concise findings from the latest stored results by evaluation category and evaluator model, applicable glossary entries, approved translation-memory matches, and the translation task's reading level. The prompt groups evaluator findings by candidate and limits their length using the generation context setting. The service requires saved feedback for every input segment.
+
+The 1 Nephi chapter 1 script runs Ministral and Gemma and uses local Qwen 3.5 4B to build a shared source-only chapter map. The map links specific source phrases to people using excerpts from the chapter. Translation, refinement, and synthesis use those links to clarify references while preserving the source point of view. The fidelity judge answers each mapped question from the draft in context, then checks its answer against the source. The verse-quality JSON records the draft and source answers, unsupported findings, and actor changes that need human review after repair.
 
 ## Synthesize several candidates
 

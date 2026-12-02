@@ -1,0 +1,24 @@
+[
+  {
+    "id": "en-grade-4",
+    "label": "English · 4th grade",
+    "locale": "en",
+    "readingLevel": "4th grade"
+  },
+  {
+    "id": "en-grade-8",
+    "label": "English · 8th grade",
+    "locale": "en",
+    "readingLevel": "8th grade"
+  },
+  {
+    "id": "es",
+    "label": "Spanish",
+    "locale": "es"
+  },
+  {
+    "id": "de",
+    "label": "German",
+    "locale": "de"
+  }
+]

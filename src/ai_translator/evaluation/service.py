@@ -23,7 +23,7 @@ from ..db.models import (
 from ..translation.errors import OllamaError
 from ..translation.ollama import Generation, OllamaClient
 from .config import EvaluationConfig, EvaluatorModel
-from .errors import EvaluationConfigurationError, EvaluationError, EvaluationOutputError
+from .errors import EvaluationConfigurationError, EvaluationOutputError
 from .plugins import EvaluationPlugin
 from .registry import EvaluatorRegistry, default_registry
 from .types import (
@@ -199,9 +199,10 @@ class EvaluationService:
         if config.num_ctx is not None:
             options["num_ctx"] = config.num_ctx
         options.update(model.options)
+        response_format = getattr(plugin, "output_schema", "json")
         outputs: list[tuple[tuple[EvaluationSegment, ...], EvaluationOutput, str, Generation]] = []
         prompt_manifest: list[dict[str, object]] = []
-        error: str | None = None
+        failures: list[str] = []
         self._report(progress_callback,
                      f"[{candidate_index}/{candidate_count}] {plugin.plugin_id} / {model.alias}: "
                      f"evaluating {len(evaluation_input.segments)} chunks in {len(batches)} batch(es).")
@@ -229,14 +230,16 @@ class EvaluationService:
                     model=model.model_name,
                     prompt=prompt,
                     options=options,
-                    format="json",
+                    format=response_format,
                 )
                 output = plugin.parse_output(generation.response)
             except Exception as exc:
-                error = str(exc)
+                failures.append(f"Batch {batch_index} ({batch_label}): {exc}")
                 self._report(progress_callback,
                              f"[{candidate_index}/{candidate_count}] {plugin.plugin_id} / {model.alias} "
-                             f"batch {batch_index}/{len(batches)} failed: {error}")
+                             f"batch {batch_index}/{len(batches)} failed: {exc}")
+                if isinstance(exc, EvaluationOutputError):
+                    continue
                 break
             outputs.append((batch, output, prompt_digest, generation))
             elapsed = time.perf_counter() - started
@@ -245,6 +248,7 @@ class EvaluationService:
                          f"batch {batch_index}/{len(batches)} completed in {elapsed:.1f}s "
                          f"(score {output.score:.2f}, {len(output.detected_issues)} issue(s)).")
 
+        error = "\n".join(failures) or None
         full_evaluation = len(evaluation_input.segments) == evaluation_input.total_segment_count
         status = ("completed" if len(outputs) == len(batches) and full_evaluation
                   else ("partial" if outputs else "failed"))
@@ -266,7 +270,7 @@ class EvaluationService:
             "provider": "ollama",
             "base_url": self.client.base_url,
             "endpoint": "/api/generate",
-            "format": "json",
+            "format": response_format,
             "stream": False,
             "evaluator_alias": model.alias,
             "model_digest_available": digest is not None,
@@ -317,9 +321,8 @@ class EvaluationService:
         self.session.flush()
 
         if merged is not None:
-            segment_keys = [segment.stable_key for segment in evaluation_input.segments]
-            scope_key = ("document" if len(evaluation_input.segments) == evaluation_input.total_segment_count
-                         else "partial")
+            segment_keys = [segment.stable_key for batch, *_ in outputs for segment in batch]
+            scope_key = "document" if status == "completed" else "partial"
             searchable_text = "\n".join((
                 merged.reasoning,
                 *merged.strengths,

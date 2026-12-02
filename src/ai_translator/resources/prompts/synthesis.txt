@@ -13,14 +13,9 @@ Source locator: $locator
 Content type: $content_type
 Voice profile: $voice_profile
 Translation goals (JSON): $translation_goals
-
-<source_text>
-$source_text
-</source_text>
-
-<candidate_translations_json>
-$candidate_translations
-</candidate_translations_json>
+Use neighboring verses only to resolve who is speaking or acting. Preserve every fact of the target verse, including names, roles, numbers, comparisons, and doctrinal claims. Simplify archaic wording and split long sentences when helpful.
+Preserve the source's first-person pronouns (I, me, my, mine, we, us, our, ours, and reflexive forms) in narration and dialogue. Restore first person if a candidate uses a name or third-person wording in its place.
+Use mapped references to clarify third-person pronouns only. Replace one with a name only when the source clearly identifies the person and the pronoun would confuse a reader. Keep clear pronouns and leave uncertain references open.
 
 <saved_evaluation_feedback_by_candidate_json>
 $evaluation_feedback
@@ -33,3 +28,15 @@ $glossary_terms
 <approved_translation_memory_json>
 $translation_memory
 </approved_translation_memory_json>
+
+Neighboring source context (JSON): $source_context
+
+<source_text>
+$source_text
+</source_text>
+
+<candidate_translations_json>
+$candidate_translations
+</candidate_translations_json>
+
+Use the source and candidate translations to write one final segment. Output only that segment in $target_locale.

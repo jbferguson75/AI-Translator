@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Translation Studio</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="sample-chapter.js" defer></script>
+  <script src="scripture-json.js" defer></script>
+  <script src="plain-text.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand"><span class="monogram" aria-hidden="true">T</span><span>Translation<br>Studio</span></div>
+      <nav aria-label="Workspace">
+        <button type="button" data-screen="translate"><span aria-hidden="true">✦</span> Translate</button>
+        <button type="button" data-screen="review"><span aria-hidden="true">✎</span> Review</button>
+        <button type="button" data-screen="manuscript"><span aria-hidden="true">▤</span> Manuscript</button>
+      </nav>
+      <div class="sidebar-foot"><span></span> Local prototype
+        <p>Sample drafts and simulated runs</p>
+      </div>
+    </aside>
+    <main id="main"></main>
+  </div>
+  <div id="announcement" class="visually-hidden" role="status"></div>
+</body>
+</html>
