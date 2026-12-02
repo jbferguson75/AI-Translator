@@ -75,6 +75,7 @@ def evaluate(
         glossary_records = _load_glossary_terms(session, translation)
         registry = scripture_registry(
             metadata=metadata, doctrine_glossary=doctrine, glossary_terms=glossary_records,
+            reference_map=(version.run_manifest or {}).get("chapter_reference_map"),
         )
         client = OllamaClient(config.base_url, timeout_seconds=config.timeout_seconds)
         candidates = EvaluationService(session, client, registry).evaluate_translation_version(

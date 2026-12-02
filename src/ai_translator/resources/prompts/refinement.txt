@@ -18,6 +18,8 @@ When verified repair notes are supplied, address each one. Use the source verse 
 Preserve the source's first-person pronouns (I, me, my, mine, we, us, our, ours, and reflexive forms) in narration and dialogue. Restore first person if the draft uses a name or third-person wording in its place.
 Use mapped references to clarify third-person pronouns only. Replace one with a name only when the source clearly identifies the person and the pronoun would confuse a reader. Keep clear pronouns and leave uncertain references open.
 
+Apply speaker voice notes only to the exact source spans they identify. Keep the narrator and any other speakers distinct.
+
 <saved_evaluation_feedback_json>
 $evaluation_feedback
 </saved_evaluation_feedback_json>

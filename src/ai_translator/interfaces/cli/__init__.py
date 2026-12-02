@@ -1364,10 +1364,13 @@ def _evaluation_registry_for_version(session, version_id: UUID, selected_plugins
         "target_locale": version.translation.target_locale, "notes": entry.notes or "",
         "glossary": entry.glossary.name,
     } for entry in entries)
-    registry = scripture_registry(glossary_terms=glossary_terms)
-    base_plugins = selected_plugins if selected_plugins is not None else list(evaluation_config.plugin_ids)
+    registry = scripture_registry(
+        glossary_terms=glossary_terms, reference_map=(version.run_manifest or {}).get("chapter_reference_map"),
+    )
+    if selected_plugins is not None:
+        return registry, selected_plugins
     scripture_plugins = [plugin_id for plugin_id in registry.ids() if plugin_id.startswith("scripture.")]
-    return registry, list(dict.fromkeys([*base_plugins, *scripture_plugins]))
+    return registry, list(dict.fromkeys([*evaluation_config.plugin_ids, *scripture_plugins]))
 
 
 def _print_refinement_results(candidates, evaluations) -> None:

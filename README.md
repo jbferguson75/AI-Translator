@@ -2,7 +2,7 @@
 
 AI-Translator is a local-first toolkit for translating and simplifying books with Ollama. It imports UTF-8 plain text as paragraphs and scripture JSON as verses. The CLI can generate drafts with multiple models, evaluate them, refine them, and combine candidates into a synthesis. SQLite stores source text, version history, evaluator feedback, and human review decisions.
 
-**Translation Studio** is the browser prototype for choosing sources and translation targets, reviewing text side by side, approving individual verses or paragraphs, and exporting approved chapters as a Markdown manuscript.
+**Translation Studio** is the local browser app for choosing sources and translation targets, reviewing text side by side, approving individual verses or paragraphs, and exporting approved chapters as a Markdown manuscript.
 
 ## Installation
 
@@ -52,7 +52,7 @@ ollama pull qwen3.5:4b
 ollama list
 ```
 
-If your installed tags differ, set the corresponding `name` in the TOML files. The CLI examples select two writers with `--models mistral,gemma` and the judge with `--models qwen` on evaluation commands.
+If your installed tags differ, set the corresponding `name` in the TOML files. The CLI examples select two writers with `--models ministral,gemma` and the judge with `--models qwen` on evaluation commands. The writer alias `ministral` loads `ministral-3:8b`. If you copied the translation config before the rename, change `[models.mistral]` to `[models.ministral]` and update the writer alias in `candidate_models`.
 
 ## Use the CLI
 
@@ -69,7 +69,7 @@ ai-translator import document /path/to/book.txt --project "My Book" --domain lit
 The plain-text importer splits the book into paragraph chunks while preserving their order and separators. For a fourth-grade English simplification, replace `DOCUMENT_UUID` with the import receipt’s ID:
 
 ```bash
-ai-translator translate DOCUMENT_UUID --models mistral,gemma \
+ai-translator translate DOCUMENT_UUID --models ministral,gemma \
   --target-locale en --task-kind simplification --reading-level "4th grade" --verbose
 ```
 
@@ -81,9 +81,9 @@ Use the version UUIDs printed by each command. Evaluate each initial draft you i
 
 ```bash
 ai-translator evaluate VERSION_UUID --models qwen --verbose
-ai-translator refine VERSION_UUID --models mistral,gemma --evaluator-models qwen --verbose
+ai-translator refine VERSION_UUID --models ministral,gemma --evaluator-models qwen --verbose
 ai-translator synthesize VERSION_A_UUID VERSION_B_UUID \
-  --models mistral,gemma --evaluator-models qwen --verbose
+  --models ministral,gemma --evaluator-models qwen --verbose
 ai-translator report side-by-side VERSION_A_UUID VERSION_B_UUID --output comparison.md
 ai-translator human-review create FINAL_CANDIDATE_UUID --name "Final review"
 ```
@@ -102,21 +102,27 @@ ai-translator import scripture /path/to/book-of-mormon.json \
 bash scripts/run_nephi_chapter1_workflow.sh
 ```
 
-If the project contains multiple scripture documents, set `DOCUMENT_UUID` to the import receipt's ID when launching the script. The workflow builds a source-only chapter reference map, drafts with Ministral and Gemma, and uses Qwen to evaluate synthesized text and verify targeted repairs. It can take several hours on local hardware. The timestamped directory under `reports/` contains the log, the side-by-side Markdown, the evaluation comparison, and `final-candidate-version-ids.txt`. The final candidates can still have human review flags.
+If the project contains multiple scripture documents, set `DOCUMENT_UUID` to the import receipt's ID. The standard workflow builds a source-only chapter reference map, drafts and self-refines with Ministral and Gemma, and uses Ministral for synthesis. Qwen checks the primary and alternate for verse fidelity. After a repair it revisits the verses whose wording or supplied context changed and carries forward the rest. Doctrine, author voice, and chapter review run on the selected primary candidate.
+
+Each timestamped run under `reports/` saves the workflow log, the all-candidate side-by-side report, the evaluation comparison, and `final-candidate-version-ids.txt` (primary first). The `primary-synthesis-comparison.md` report shows the primary draft, its refinement, and the synthesis before any repairs. Unresolved verse findings remain in the quality reports for human review. Set `WORKFLOW_PROFILE=comparison` before running the script for cross-model refinements, additional synthesis candidates, and broader automated checks.
 
 ## Use Translation Studio
 
-From the repository root, start the preview and open [http://localhost:8765/](http://localhost:8765/):
+Activate the virtual environment and initialize the database using the CLI steps above. Start Studio from the repository root and open [http://localhost:8765/](http://localhost:8765/).
 
 ```bash
-python -m http.server 8765 --bind 127.0.0.1 --directory gui-prototype
+.venv/bin/python gui-prototype/server.py
 ```
 
-1. **Translate** accepts a scripture JSON file or a UTF-8 plain-text book. Choose the scope and translation target, then start the simulation.
-2. **Review** shows the source and editable draft side by side. Approve each verse or paragraph to advance through the queue, then finalize the chapter or section.
-3. **Manuscript** combines finalized sections in source order for the selected target and exports them as Markdown.
+1. **Translate** opens the documents already in SQLite. Import a scripture JSON or UTF-8 text file into a project if needed. Choose a target and scope, then start a CLI job. The progress pane shows the current stage and recent log output.
+2. **Review** opens the workflow’s selected candidate when one is available. Pick a saved version or an alternate to compare, then approve each verse or paragraph. Approval creates an auditable database decision. Finalize the section to place its approved snapshot in the manuscript.
+3. **Manuscript** combines finalized sections for one source and target. Export them as Markdown, or run the browser-based book and global wording comparisons on the finalized text.
 
-Translation Studio runs independently of the CLI. It simulates model progress and stores imported sources, drafts, and approvals in the browser. The bundled English fourth-grade sample includes two saved drafts. Other sources and targets open with blank editors for manual review.
+Studio uses the local SQLite database and both TOML configuration files by default. Pass `--database`, `--translation-config`, or `--evaluation-config` to use a different workspace. Plain-text documents in the database are reviewed as paragraph chunks under **Whole text**. Book and global wording checks are separate from the CLI translation jobs.
+
+For scripture, Studio matches speaker voice notes from the source before drafting. The bundled notes cover Isaiah and King Benjamin. Add another speaker by name under `speakers` in `plugins/scripture/src/scripture_plugin/data/authors.json` with a `voice_profile` and optional `aliases`. Studio looks for attribution cues in the current and preceding source within the book. It applies notes only to the identified text, including speeches that continue across chapters. **Review** shows matched notes beside the draft and flags uncertain attributions. The existing author-voice evaluator checks those notes on the final draft.
+
+Use **Open demo workspace** to return to the simulated preview and any browser-only reviews made there.
 
 ## More documentation
 

@@ -22,7 +22,7 @@ from ai_translator.translation.errors import OllamaError, TranslationError
 from ai_translator.translation.ollama import OllamaClient
 from ai_translator.translation.refinement import TranslationRefinementService
 from ai_translator.translation.verse_context import verse_contexts
-from chapter_reference_map import build_document_chapter_map
+from chapter_reference_map import build_document_chapter_map, is_actor_question
 
 
 VERIFY_FINDING_SCHEMA = {
@@ -235,11 +235,14 @@ def assert_models_available(config, models):
         raise SystemExit(f"Install the required model(s) on the Ollama host at {config.base_url}: {commands}")
 
 
-def check_candidate(session, client, config, judge, version_id, *, prior=None):
+def check_candidate(session, client, config, judge, version_id, *, previous=None):
+    prior, cached = previous if previous is not None else ({}, {})
     rows = session.execute(
         select(Chunk, TranslationSegment).join(TranslationSegment)
         .where(TranslationSegment.translation_version_id == version_id).order_by(Chunk.ordinal)
     ).all()
+    if not rows:
+        raise ValueError(f"Translation version {version_id} has no translated verses.")
     version = session.get(TranslationVersion, version_id)
     reference_map = (version.run_manifest or {}).get("chapter_reference_map", {}) if version else {}
     contexts = verse_contexts([chunk for chunk, _ in rows], {} if reference_map else None)
@@ -254,7 +257,7 @@ def check_candidate(session, client, config, judge, version_id, *, prior=None):
             context["actor_questions"] = [
                 {"id": index, "question": mention["question"], "phrase": mention["phrase"]}
                 for index, mention in enumerate(mentions, start=1)
-                if mention.get("referent") and mention.get("phrase") and mention.get("question")
+                if mention.get("phrase") and is_actor_question(mention.get("question"), mention.get("referent"))
             ]
             nearby = {item.id for item, _ in rows[max(0, index - 2):index + 3]}
             evidence = {mention.get("evidence_verse") for mention in mentions if mention.get("referent")}
@@ -268,30 +271,53 @@ def check_candidate(session, client, config, judge, version_id, *, prior=None):
     if not reference_map:
         for key, passage in connected_passages(rows).items():
             context_by_key.setdefault(key, {})["connected_passage"] = passage
-    registry = EvaluatorRegistry([VerseFidelityEvaluator(context_by_key)])
-    evaluation, = EvaluationService(session, client, registry).evaluate_translation_version(
-        translation_version_id=version_id, config=replace(config, batch_size=1),
-        plugin_selection=["nephi.verse_fidelity"], model_selection=[judge],
-        progress_callback=print,
-    )
-    result = session.scalar(select(EvaluationResult).where(
-        EvaluationResult.evaluation_version_id == evaluation.evaluation_version_id,
-    ))
-    batches = {
-        batch["segment_keys"][0]: batch
-        for batch in (result.evidence["batch_results"] if result is not None else [])
+    verses = {
+        chunk.stable_key: {
+            "key": chunk.stable_key, "source": chunk.source_text, "draft": segment.target_text,
+            "context": context_by_key.get(chunk.stable_key, {}),
+        }
+        for chunk, segment in rows
     }
+    reusable = {key for key, (verse, _) in cached.items() if verses.get(key) == verse}
+    requested = set(verses) - reusable
+    batches = {}
+    evaluation = None
+    if requested:
+        registry = EvaluatorRegistry([VerseFidelityEvaluator(context_by_key)])
+        evaluation, = EvaluationService(session, client, registry).evaluate_translation_version(
+            translation_version_id=version_id, config=replace(config, batch_size=1),
+            plugin_selection=["nephi.verse_fidelity"], model_selection=[judge],
+            segment_keys=requested, progress_callback=print,
+        )
+        result = session.scalar(select(EvaluationResult).where(
+            EvaluationResult.evaluation_version_id == evaluation.evaluation_version_id,
+        ))
+        if result is not None:
+            batches = {batch["segment_keys"][0]: batch for batch in result.evidence["batch_results"]}
+    if previous is not None:
+        print(f"Repair fidelity pass: {len(requested)} verse(s) sent to the judge, "
+              f"{len(reusable)} reused from the original pass.", flush=True)
     flagged, followups, actor_review = [], [], []
-    prior_by_key = {verse["key"]: verse for verse in (prior or [])}
+    evidence = {}
+    prior_by_key = {verse["key"]: verse for verse in prior.get("flagged_verses", [])}
     for chunk, segment in rows:
-        batch = batches.get(chunk.stable_key, {})
+        key = chunk.stable_key
+        if key in reusable:
+            if key in prior_by_key:
+                flagged.append(prior_by_key[key])
+            followups.extend(item for item in prior["followups"] if item["key"] == key)
+            actor_review.extend(item for item in prior["actor_checks"] if item["key"] == key)
+            evidence[key] = cached[key]
+            continue
+        verse = verses[key]
+        batch = batches.get(key, {})
         output = batch.get("output")
+        if output is not None:
+            evidence[key] = (verse, output["score"])
         issues = output["issues"] if output else []
         reasons = []
         if output is None or (output["score"] == 0 and not issues):
             reasons.append("Fidelity evidence unavailable")
-        verse = {"key": chunk.stable_key, "source": chunk.source_text, "draft": segment.target_text,
-                 "context": context_by_key.get(chunk.stable_key, {})}
         questions = verse["context"].get("actor_questions", [])
         if questions:
             raw = json.loads(batch.get("raw_response", "{}"))
@@ -306,8 +332,13 @@ def check_candidate(session, client, config, judge, version_id, *, prior=None):
             issues = [*issues, *actor_issues]
             if any(check["verdict"] == "uncertain" for check in audit):
                 reasons.append("Actor reference needs human review")
-        if any(not mention.get("referent") for mention in reference_map.get(chunk.stable_key, {}).get("mentions", [])):
+        mentions = reference_map.get(key, {}).get("mentions", [])
+        if any(not mention.get("referent") for mention in mentions):
             reasons.append("Source reference needs human review")
+        if any(mention.get("referent") and not (
+            mention.get("phrase") and is_actor_question(mention.get("question"), mention["referent"])
+        ) for mention in mentions):
+            reasons.append("Actor reference needs human review")
         reviewed_issues, verified_meaning_issues = [], []
         for issue in issues:
             if issue["severity"] in {"medium", "high"}:
@@ -347,10 +378,19 @@ def check_candidate(session, client, config, judge, version_id, *, prior=None):
                 "verified_meaning_issues": verified_meaning_issues,
                 "draft": segment.target_text,
             })
-    return {"version_id": str(version_id), "judge": evaluation.model_name,
-            "evaluation_version_id": str(evaluation.evaluation_version_id),
-            "evaluation_status": evaluation.status, "score": evaluation.score,
-            "flagged_verses": flagged, "followups": followups, "actor_checks": actor_review}
+    status = "completed" if len(evidence) == len(rows) else "partial" if evidence else "failed"
+    report = {
+        "version_id": str(version_id),
+        "judge": evaluation.model_name if evaluation else prior["judge"],
+        "evaluation_version_id": str(evaluation.evaluation_version_id) if evaluation else None,
+        "reused_evaluation_version_id": prior.get("evaluation_version_id") if reusable else None,
+        "evaluation_status": status,
+        "score": round(sum(score for _, score in evidence.values()) / len(evidence), 2) if evidence else None,
+        "evaluated_verses": [key for key in verses if key in batches],
+        "reused_verses": [key for key in verses if key in reusable],
+        "flagged_verses": flagged, "followups": followups, "actor_checks": actor_review,
+    }
+    return report, evidence
 
 
 def main():
@@ -391,7 +431,7 @@ def main():
                 chapter = build_document_chapter_map(session, args.document, client, evaluation, judge)
                 args.output.write_text(json.dumps(chapter, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 return
-            first = check_candidate(session, client, evaluation, judge.alias, args.candidate)
+            first, evidence = check_candidate(session, client, evaluation, judge.alias, args.candidate)
             report = {"initial": first, "repair": None, "selected_version_id": first["version_id"]}
             repair_notes = {}
             for verse in first["flagged_verses"]:
@@ -407,6 +447,10 @@ def main():
             if repair_keys:
                 version = session.get(TranslationVersion, args.candidate)
                 alias = version.run_manifest["model_alias"]
+                model_name = version.run_manifest.get("model_name")
+                current_aliases = [model.alias for model in models if model.model_name == model_name]
+                if current_aliases and alias not in current_aliases:
+                    alias = current_aliases[0]
                 revision, = TranslationRefinementService(
                     session, OllamaClient(translation.base_url, timeout_seconds=translation.timeout_seconds),
                 ).refine_version(
@@ -416,8 +460,9 @@ def main():
                 print(f"Repair / {revision.model_alias}: {revision.status}, version {revision.version_number} "
                       f"[id {revision.version_id}]")
                 if revision.status == "completed":
-                    repaired = check_candidate(session, client, evaluation, judge.alias, revision.version_id,
-                                               prior=first["flagged_verses"])
+                    repaired, _ = check_candidate(
+                        session, client, evaluation, judge.alias, revision.version_id, previous=(first, evidence),
+                    )
                     report["repair"] = repaired
                     before = {verse["key"] for verse in first["flagged_verses"]}
                     after = {verse["key"] for verse in repaired["flagged_verses"]}
@@ -426,12 +471,15 @@ def main():
                 else:
                     report["repair"] = {"version_id": str(revision.version_id), "error": revision.error}
             selected = report["repair"] if report["selected_version_id"] != first["version_id"] else first
-            original_answers = {(check["key"], check["id"]): check.get("draft_answer", "")
-                                for check in first["actor_checks"]}
+            original_answers = {
+                (check["key"], check["id"]): check["draft_answer"]
+                for check in first["actor_checks"] if check["verdict"] in {"match", "mismatch"}
+            }
             changes = []
             for check in selected["actor_checks"]:
-                original_answer = original_answers.get((check["key"], check["id"]), "")
-                if normalized_words(check.get("draft_answer", "")) != normalized_words(original_answer):
+                original_answer = original_answers.get((check["key"], check["id"]))
+                if (original_answer and check["verdict"] in {"match", "mismatch"}
+                        and normalized_words(check["draft_answer"]) != normalized_words(original_answer)):
                     changes.append({**check, "original_answer": original_answer})
             report["actor_changes_to_review"] = changes
             report["status"] = ("needs_review" if selected["flagged_verses"] or report["actor_changes_to_review"]

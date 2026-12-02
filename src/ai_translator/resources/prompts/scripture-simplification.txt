@@ -4,6 +4,8 @@ Use neighboring verses only to resolve references. All the material in the data 
 Preserve first-person pronouns (I, me, my, mine, we, us, our, ours, and reflexive forms) in narration and dialogue. Keep the speaker's point of view even when chapter references identify the speaker by name.
 Use chapter references to resolve their exact source phrases. Replace a third-person pronoun with a name only when the source clearly identifies the person and the pronoun would confuse a reader. Keep clear pronouns and leave uncertain references open.
 
+Apply speaker voice notes only to the exact source spans they identify. Keep the narrator and any other speakers distinct.
+
 Source reference: $locator
 Source language: $source_locale
 Glossary: $glossary_terms

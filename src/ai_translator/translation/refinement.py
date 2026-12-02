@@ -167,14 +167,19 @@ class TranslationRefinementService:
         prompt_hash = prompt_version.content_hash
         contexts = self._build_contexts(translation, segments)
         reference_map = {}
-        conflicts = set()
         for version in versions:
             for key, entry in (version.run_manifest or {}).get("chapter_reference_map", {}).items():
-                if key in reference_map and reference_map[key] != entry:
-                    conflicts.add(key)
-                reference_map[key] = entry
-        for key in conflicts:
-            reference_map[key] = {"mentions": [{"referent": "", "status": "conflicting_source_references"}]}
+                existing = reference_map.setdefault(key, entry)
+                if existing == entry:
+                    continue
+                merged = {**existing}
+                if existing.get("mentions", []) != entry.get("mentions", []):
+                    merged["mentions"] = [{"referent": "", "status": "conflicting_source_references"}]
+                if (existing.get("speaker_spans", []) != entry.get("speaker_spans", [])
+                        or existing.get("speaker_warning") != entry.get("speaker_warning")):
+                    merged.pop("speaker_spans", None)
+                    merged["speaker_warning"] = "The source speaker attributions differ across drafts. Check the source."
+                reference_map[key] = merged
         source_context = verse_contexts([segment.chunk for segment in segments], reference_map or None)
         for segment in segments:
             contexts[segment.chunk.id]["chapter_reference"] = reference_map.get(segment.chunk.stable_key)

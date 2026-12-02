@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import create_engine, select, event
@@ -130,6 +130,112 @@ def test_evaluation_saves_later_batch_after_invalid_output(translation_db):
     assert result.evidence["batch_results"][0]["segment_keys"] == ["1:1:2"]
 
 
+def test_repair_rechecks_changed_verse_and_cited_context(translation_db, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from nephi_chapter1_quality import check_candidate
+
+    session, _project, document, chunk = translation_db
+    for number in range(2, 7):
+        session.add(Chunk(
+            document_id=document.id, stable_key=f"1:1:{number}", ordinal=number,
+            source_text=f"Source for verse {number}.", source_hash=str(number) * 64,
+            locator={**chunk.locator, "reference": f"1 Nephi 1:{number}", "verse": number},
+        ))
+    session.commit()
+
+    class Writer(FakeOllama):
+        def generate(self, *, model, prompt, options=None):
+            text = ("Repaired wording." if model == "gemma3:4b" and "Source for verse 6." in prompt
+                    and '"verse": 6' in prompt else "Draft wording.")
+            return Generation(model, text, None, None, None, None)
+
+    reference_map = {"1:1:2": {"mentions": [
+        {"phrase": "verse", "referent": "Lehi", "evidence_verse": 6, "question": "Who spoke?"},
+        {"phrase": "verse", "referent": "Lehi", "evidence_verse": 2, "question": "What happened?"},
+        {"phrase": "verse", "referent": "Lehi", "evidence_verse": 2, "question": "Who saw Lehi?"},
+    ]}}
+    versions = TranslationService(session, Writer()).translate_document(
+        document_id=document.id, target_locale="es", config=make_config(),
+        model_selection=["mistral", "gemma"], chapter_reference_map=reference_map,
+    )
+
+    class Judge(FakeOllama):
+        def generate(self, *, model, prompt, options=None, format=None):
+            self.prompts.append(prompt)
+            verse = json.loads(prompt.rsplit("Segments (JSON data):\n", 1)[-1])[0]
+            number = int(verse["key"][-1])
+            questions = verse["locator"]["source_context"].get("actor_questions", [])
+            assert [question["question"] for question in questions] == (["Who spoke?"] if number == 2 else [])
+            issues = [{
+                "type": "omission", "severity": "medium", "description": "A fact is missing.",
+                "source_quote": verse["source"], "draft_quote": "",
+            }] if number == 5 else []
+            return Generation(model, json.dumps({
+                "score": number * 10, "confidence": 0.8, "reasoning": "Compared.",
+                "issues": issues, "actor_checks": [{
+                    "id": 1, "draft_answer": "Lehi", "source_answer": "Lehi",
+                    "draft_quote": "Draft wording.", "verdict": "match",
+                }] if questions else [],
+            }), None, None, None, None)
+
+    judge = Judge()
+    config = EvaluationConfig(
+        base_url=judge.base_url, timeout_seconds=1,
+        evaluator_models={"qwen": EvaluatorModel("qwen", "qwen3:8b")},
+        candidate_models=("qwen",), plugin_ids=("fidelity",), batch_size=1,
+    )
+    first = check_candidate(session, judge, config, "qwen", versions[0].version_id)
+    initial, _ = first
+    assert len(judge.prompts) == 6
+    assert initial["evaluation_status"] == "completed"
+    assert initial["actor_checks"][0]["verdict"] == "match"
+    assert [verse["key"] for verse in initial["flagged_verses"]] == ["1:1:2", "1:1:5"]
+
+    judge.prompts.clear()
+    repaired, _ = check_candidate(session, judge, config, "qwen", versions[1].version_id, previous=first)
+    assert len(judge.prompts) == 2
+    assert repaired["evaluated_verses"] == ["1:1:2", "1:1:6"]
+    assert repaired["reused_verses"] == ["1:1:1", "1:1:3", "1:1:4", "1:1:5"]
+    assert repaired["evaluation_status"] == "completed"
+    assert repaired["score"] == initial["score"] == 35
+    assert repaired["flagged_verses"] == initial["flagged_verses"]
+    result = session.scalar(select(EvaluationResult).where(
+        EvaluationResult.evaluation_version_id == UUID(repaired["evaluation_version_id"]),
+    ))
+    assert result.scope_key == "partial"
+    assert result.evidence["segment_keys"] == repaired["evaluated_verses"]
+
+    judge.prompts.clear()
+    unchanged, _ = check_candidate(session, judge, config, "qwen", versions[0].version_id, previous=first)
+    assert judge.prompts == []
+    assert unchanged["evaluation_version_id"] is None
+    assert unchanged["reused_evaluation_version_id"] == initial["evaluation_version_id"]
+    assert unchanged["flagged_verses"] == initial["flagged_verses"]
+
+
+def test_scripture_evaluation_respects_explicit_plugins(translation_db):
+    pytest.importorskip("scripture_plugin")
+    from ai_translator.interfaces.cli import _evaluation_registry_for_version
+
+    session, _project, document, _chunk = translation_db
+    version, = TranslationService(session, FakeOllama()).translate_document(
+        document_id=document.id, target_locale="es", config=make_config(), model_selection=["mistral"],
+    )
+    config = EvaluationConfig(
+        base_url=FakeOllama.base_url, timeout_seconds=1, evaluator_models={},
+        candidate_models=(), plugin_ids=("fidelity", "readability"),
+    )
+    registry, selected = _evaluation_registry_for_version(
+        session, version.version_id, ["fidelity"], config,
+    )
+    assert "scripture.author_voice" in registry.ids()
+    assert selected == ["fidelity"]
+    _, defaults = _evaluation_registry_for_version(session, version.version_id, None, config)
+    assert defaults == ["fidelity", "readability", *(
+        plugin for plugin in registry.ids() if plugin.startswith("scripture.")
+    )]
+
+
 def test_comparison_shows_each_judge_and_scores_shared_evidence(translation_db):
     session, _project, document, _chunk = translation_db
     first, second = TranslationService(session, FakeOllama()).translate_document(
@@ -160,6 +266,113 @@ def test_comparison_shows_each_judge_and_scores_shared_evidence(translation_db):
     assert {item["judge"] for item in a["evaluations"]["fidelity"]} == {"qwen3:8b", "gemma3:4b"}
     assert a["categories"]["fidelity"]["judges"] == ["qwen3:8b"]
     assert a["overall_score"] == b["overall_score"] == 60
+
+
+def test_speaker_map_uses_prior_source_cues_and_keeps_quotation_boundaries(monkeypatch):
+    pytest.importorskip("scripture_plugin")
+    from scripture_plugin.metadata import ScriptureMetadata
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from speaker_voice_map import REVIEW_MESSAGE, alias_patterns, build_speaker_map, names_possible_speaker
+
+    rows = [
+        ("8:2:39", 2, "King Benjamin spoke to the people, saying: Listen to my words."),
+        *[(f"8:2:{number}", 2, "These are my words.") for number in range(40, 47)],
+        ("8:3:1", 3, "And now I speak to you. He paused before he continued."),
+        ("8:3:2", 3, "And he said to them: Hear my words. The people replied."),
+        ("8:3:3", 3, "The crowd murmured about King Benjamin."),
+    ]
+    profile = ScriptureMetadata.load().speakers
+    assert not names_possible_speaker("The Lord said unto Isaiah:", alias_patterns(profile)["Isaiah"])
+    result = {"spans": [{
+        "speaker": "King Benjamin", "start_key": "8:3:2", "end_key": "8:3:2",
+        "start_quote": "Hear my", "end_quote": "my words.",
+        "cue_key": "8:2:39",
+    }], "uncertain_keys": ["8:3:1"]}
+
+    class Judge(FakeOllama):
+        def generate(self, *, model, prompt, options=None, format=None):
+            assert "8:2:39" in prompt
+            assert "8:2:39" in format["properties"]["spans"]["items"]["properties"]["cue_key"]["enum"]
+            return Generation(model, json.dumps(result), None, None, None, None)
+
+    config = EvaluationConfig(
+        base_url=Judge.base_url, timeout_seconds=1, evaluator_models={}, candidate_models=(), plugin_ids=(),
+    )
+    judge = EvaluatorModel("qwen", "qwen3:8b")
+    entries = build_speaker_map(rows, 3, profile, Judge(), config, judge)
+    assert entries["8:3:1"] == {"speaker_warning": REVIEW_MESSAGE}
+    assert entries["8:3:2"]["speaker_spans"][0]["source_span"] == "Hear my words."
+    assert "8:3:3" not in entries
+    # Even a model response covering the whole verse keeps the named speech only.
+    rows[9] = ("8:3:2", 3, "King Benjamin said to them: Hear my words.")
+    result["spans"][0].update(start_quote="King Benjamin", end_quote="my words.")
+    entries = build_speaker_map(rows, 3, profile, Judge(), config, judge)
+    assert entries["8:3:2"]["speaker_spans"][0]["source_span"] == "Hear my words."
+    result["spans"][0]["end_quote"] = '"'
+    entries = build_speaker_map(rows, 3, profile, Judge(), config, judge)
+    assert entries["8:3:2"]["speaker_spans"][0]["source_span"] == "Hear my words."
+    rows[9] = ("8:3:2", 3, "The angel said unto King Benjamin: Hear my words.")
+    entries = build_speaker_map(rows, 3, profile, Judge(), config, judge)
+    assert entries["8:3:2"] == {"speaker_warning": REVIEW_MESSAGE}
+    result["spans"][0]["cue_key"] = "8:3:1"
+    entries = build_speaker_map(rows, 3, profile, Judge(), config, judge)
+    assert entries["8:3:2"] == {"speaker_warning": REVIEW_MESSAGE}
+
+
+def test_speaker_notes_reach_writers_and_existing_voice_evaluator(translation_db):
+    pytest.importorskip("scripture_plugin")
+    from ai_translator.translation.refinement import TranslationRefinementService
+    from scripture_plugin.evaluators import AuthorVoiceEvaluator
+
+    session, _project, document, chunk = translation_db
+    reference_map = {chunk.stable_key: {"speaker_spans": [
+        {"speaker": "Isaiah", "source_span": "In the beginning", "voice_note": "Preserve parallel lines."},
+    ]}}
+    writer = FakeOllama()
+    config = make_config()
+    originals = TranslationService(session, writer).translate_document(
+        document_id=document.id, target_locale="es", config=config,
+        model_selection=["mistral", "gemma"], chapter_reference_map=reference_map,
+    )
+
+    class Judge(FakeOllama):
+        def generate(self, *, model, prompt, options=None, format=None):
+            self.prompts.append(prompt)
+            return Generation(model, json.dumps({
+                "score": 90, "confidence": 1, "reasoning": "Test evaluation.",
+            }), None, None, None, None)
+
+    judge = Judge()
+    evaluation = EvaluationConfig(
+        base_url=judge.base_url, timeout_seconds=1,
+        evaluator_models={"qwen": EvaluatorModel("qwen", "qwen3:8b")},
+        candidate_models=("qwen",), plugin_ids=("fidelity",),
+    )
+    service = EvaluationService(session, judge)
+    for version in originals:
+        service.evaluate_translation_version(translation_version_id=version.version_id, config=evaluation)
+    refinement = TranslationRefinementService(session, writer)
+    revised, = refinement.refine_version(
+        translation_version_id=originals[0].version_id, config=config, model_selection=["mistral"],
+    )
+    service.evaluate_translation_version(translation_version_id=revised.version_id, config=evaluation)
+    synthesis, = refinement.synthesize_versions(
+        translation_version_ids=[revised.version_id, originals[1].version_id],
+        config=config, model_selection=["mistral"],
+    )
+    assert synthesis.status == "completed"
+    assert len(writer.prompts) == 4
+    assert all('"speaker": "Isaiah"' in prompt for _, prompt, _ in writer.prompts)
+    stored_map = session.get(TranslationVersion, synthesis.version_id).run_manifest["chapter_reference_map"]
+    assert stored_map == reference_map
+    from ai_translator.evaluation.registry import EvaluatorRegistry
+    evaluator = AuthorVoiceEvaluator(reference_map=stored_map)
+    EvaluationService(session, judge, EvaluatorRegistry([evaluator])).evaluate_translation_version(
+        translation_version_id=synthesis.version_id, config=evaluation, plugin_selection=[evaluator.plugin_id],
+    )
+    assert '"speaker":"Isaiah"' in judge.prompts[-1]
+    assert "Preserve parallel lines." in judge.prompts[-1]
 
 
 def test_scripture_simplification_uses_only_neighbors_in_same_chapter(translation_db):

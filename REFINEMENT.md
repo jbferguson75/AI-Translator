@@ -14,7 +14,7 @@ ai-translator evaluate TRANSLATION_VERSION_UUID \
 ai-translator refine TRANSLATION_VERSION_UUID \
   --config ai-translator.toml \
   --evaluation-config ai-translator-evaluation.toml \
-  --models qwen,mistral,gemma \
+  --models qwen,ministral,gemma \
   --evaluator-models qwen,mistral,gemma \
   --verbose
 ```
@@ -31,7 +31,7 @@ Evaluate each source candidate, then supply their version IDs together:
 ai-translator synthesize VERSION_ID_1 VERSION_ID_2 VERSION_ID_3 \
   --config ai-translator.toml \
   --evaluation-config ai-translator-evaluation.toml \
-  --models qwen,mistral,gemma \
+  --models qwen,ministral,gemma \
   --evaluator-models qwen,mistral,gemma \
   --verbose
 ```
@@ -42,7 +42,7 @@ Candidates must belong to the same translation task and contain exactly the same
 
 Each new version stores its operation type, input version IDs, evaluator-version IDs, prompt version and hash, model metadata, per-chunk source and input-target hashes, evaluation-result IDs, and glossary/memory snapshots. It is linked to a primary parent version; synthesis also records all input parents in its manifest. Previous translations are not changed. Review or approve the new outputs with the regular human-review workflow.
 
-Evaluation runs use the core plugins and evaluator aliases from the evaluation configuration unless overridden. For scripture documents, run `scripture evaluate NEW_VERSION_ID --config ai-translator-evaluation.toml --models qwen,mistral,gemma` on each generated version to add the Scripture-specific evaluator results. The refinement and synthesis commands consume those saved Scripture results when they are present on their input versions.
+An explicit `--plugins` list controls which evaluators run on the new version. With the option omitted, refinement and synthesis use the configured core plugins and also include the installed Scripture evaluators for scripture documents. These commands use saved results from their input versions as feedback, including results added through `scripture evaluate`.
 
 ## Bounded iterative improvement
 

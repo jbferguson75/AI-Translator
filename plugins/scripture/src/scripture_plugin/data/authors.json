@@ -29,5 +29,21 @@
       "voice_profile": "Evaluate for first-person record-keeper perspective, direct address, and concluding exhortation where supported by the passage.",
       "books": ["Ether", "Moroni"]
     }
+  },
+  "speakers": {
+    "Isaiah": {
+      "aliases": [
+        "Isaiah",
+        "Esaias"
+      ],
+      "voice_profile": "Preserve parallel clauses, repetitions, and recurring images when they carry meaning. Preserve changes in the person or group being addressed. Use familiar words while retaining the relationships between the lines."
+    },
+    "King Benjamin": {
+      "aliases": [
+        "King Benjamin",
+        "Benjamin"
+      ],
+      "voice_profile": "Preserve his direct address to his listeners and his shifts between first-person testimony and instruction. Keep his voice distinct from the narrator, the people's responses, and speech he quotes."
+    }
   }
 }

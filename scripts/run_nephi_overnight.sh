@@ -24,7 +24,7 @@ READING_LEVEL="${READING_LEVEL:-4th grade}"
 
 # Run every configured candidate model by default. Override these variables to
 # narrow a run; each model's translations and evaluations are independently versioned.
-TRANSLATION_MODELS="${TRANSLATION_MODELS:-llama,mistral,gemma}"
+TRANSLATION_MODELS="${TRANSLATION_MODELS:-llama,ministral,gemma}"
 EVALUATOR_MODELS="${EVALUATOR_MODELS:-llama,mistral,gemma}"
 GLOSSARY_MODEL="${GLOSSARY_MODEL:-${TRANSLATION_MODELS%%,*}}"
 REVIEW_LEVELS="${REVIEW_LEVELS:-1,2,3,4}"

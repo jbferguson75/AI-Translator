@@ -31,6 +31,18 @@
       '<p>Check translation-options.json and reload Translation Studio through its local preview.</p></section>';
     return;
   }
+  if (new URLSearchParams(location.search).get("demo") !== "1") {
+    try {
+      const catalog = await window.studioApi("catalog");
+      if (catalog) {
+        window.startLiveStudio(catalog, translationOptions);
+        return;
+      }
+    } catch (error) {
+      main.textContent = error.message;
+      return;
+    }
+  }
   const storageKey = "scripture-studio-prototype-v1";
   const plans = {
     standard: [
@@ -38,14 +50,16 @@
       ["Initial drafts", "Ministral and Gemma are drafting the chapter.", 26],
       ["Refinement", "Each model is refining its draft.", 27],
       ["Synthesis", "The models are combining the refined drafts.", 19],
-      ["Final fidelity", "Qwen is checking meaning, actors, and viewpoint.", 14],
+      ["Verse checks", "Qwen is checking meaning, actors, and viewpoint.", 9],
+      ["Chapter checks", "Qwen is checking how the chapter reads as a whole.", 5],
     ],
     comparison: [
       ["Chapter prepass", "Qwen is mapping speakers and references.", 8],
       ["Initial drafts", "Ministral and Gemma are drafting the chapter.", 14],
       ["Refinement", "Both models are refining both drafts.", 33],
       ["Synthesis", "The models are comparing four refinements.", 27],
-      ["Final fidelity", "Qwen is checking both candidates.", 18],
+      ["Verse checks", "Qwen is checking the verses in both candidates.", 12],
+      ["Chapter checks", "Qwen is checking chapter flow in both candidates.", 6],
     ],
   };
   const focusNotes = {
@@ -60,7 +74,7 @@
 
   let storageAvailable = true;
   let state = { profile: "standard", run: null, sourceId: "sample", book: 1, first: 1, last: 1,
-    reviewBook: 1, reviewChapter: 1, reviewData: {}, targetId: sampleTarget };
+    reviewBook: 1, reviewChapter: 1, reviewData: {}, manuscriptChecks: {}, glossary: {}, targetId: sampleTarget };
   try {
     const stored = localStorage.getItem(storageKey);
     if (stored) state = { ...state, ...JSON.parse(stored) };
@@ -85,6 +99,8 @@
   let selected = units(chapter)[0].number;
   let filter = "all";
   let feedback = "";
+  let manuscriptBookNumber;
+  let glossarySelection;
 
   function currentSource() {
     return sources.find((source) => source.id === state.sourceId) || sample;
@@ -101,7 +117,7 @@
     state.reviewBook = book.number;
     state.reviewChapter = chapter.number;
     selected = units(chapter)[0].number;
-    if (isTextSource() && filter === "flagged") filter = "all";
+    if (filter === "flagged") filter = "all";
   }
 
   function currentTarget() {
@@ -251,10 +267,10 @@
       if (stageProgress >= end) stage = "Complete";
       else if (run && stageProgress >= start) {
         stage = run.startedAt ? "In progress" : "Paused";
-        active = textRun ? detail.replace("the chapter", "the text") : detail;
+        active = textRun ? detail.replace("verses", "paragraphs").replace(/chapter/g, "section") : detail;
       }
       return `<li data-state="${stage === "Complete" ? "complete" : stage === "Waiting" ? "waiting" : "active"}">
-        <span>${textRun && name === "Chapter prepass" ? "Context prepass" : name}</span><span>${stage}</span></li>`;
+        <span>${textRun ? name.replace("Chapter prepass", "Context prepass").replace("Verse", "Paragraph").replace("Chapter", "Section") : name}</span><span>${stage}</span></li>`;
     });
     main.querySelector("#percent").textContent = `${progress}%`;
     main.querySelector("#progress").value = progress;
@@ -293,7 +309,7 @@
     const unitCount = chapters.reduce((total, entry) => total + units(entry).length, 0);
     const prose = isTextSource(source);
     const scope = prose ? "section" : "chapter";
-    return heading("Translate", `Select a ${scope} range and follow the run from prepass to fidelity review.`, source.title) +
+    return heading("Translate", `Select a ${scope} range and follow the run through ${prose ? "paragraph and section" : "verse and chapter"} checks.`, source.title) +
       `<div class="split">
         <section class="card">
           <h2>${prose ? "Section selection" : "Chapter selection"}</h2>
@@ -351,6 +367,75 @@
     })).filter((flag) => flag.source !== flag.draft);
   }
 
+  function glossaryEntries() {
+    return state.glossary[[currentSource().id, currentTarget().id].join("/")] || [];
+  }
+
+  function normalizedPhrase(text) {
+    return text.normalize("NFC").trim().replace(/\s+/g, " ");
+  }
+
+  function containsPhrase(text, phrase, matchCase = false) {
+    const literal = normalizedPhrase(phrase).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![\\p{L}\\p{N}_])${literal}(?![\\p{L}\\p{N}_])`, matchCase ? "u" : "iu")
+      .test(normalizedPhrase(text));
+  }
+
+  function glossaryFlags(source, draft) {
+    if (!draft.trim()) return [];
+    return glossaryEntries().filter((entry) => entry.status === "approved" &&
+      containsPhrase(source, entry.source) && !containsPhrase(draft, entry.preferred, entry.kind === "required"));
+  }
+
+  function glossaryPanel() {
+    const entries = glossaryEntries().filter((entry) => entry.status === "pending" || entry.status === "approved");
+    return `<section id="review-glossary" class="card glossary-panel" aria-label="Review glossary">
+      <h2>Glossary</h2>
+      <p class="small">${escape(currentSource().title)} · ${escape(currentTarget().label)}. Approved entries flag wording in Review.</p>
+      <form id="glossary-form" hidden>
+        <div class="fields">
+          <label>Source phrase<input id="glossary-source" name="source" type="text" maxlength="250" required></label>
+          <label>Preferred wording<input id="glossary-preferred" name="preferred" type="text" maxlength="250" required></label>
+        </div>
+        <label class="form-field">Wording rule<select name="kind">
+          <option value="preferred">Preferred</option><option value="required">Required</option>
+        </select></label>
+        <div class="actions">
+          <button type="submit" class="button">Save suggestion</button>
+          ${action("Cancel", "cancel-glossary", { secondary: true })}
+        </div>
+        <p id="glossary-error" class="small" role="status"></p>
+      </form>
+      ${entries.length ? `<ul class="glossary-entries">${entries.map((entry) => `<li>
+        <div><strong>${escape(entry.source)} → ${escape(entry.preferred)}</strong>
+          <p class="small">${entry.kind === "required" ? "Required" : "Preferred"} · ${entry.status === "approved" ? "Approved" : "Suggestion"}</p></div>
+        ${entry.status === "pending" ? `<div class="actions">
+          <button type="button" class="button" data-action="approve-glossary" data-entry="${entry.id}">Approve rule</button>
+          <button type="button" class="button secondary" data-action="dismiss-glossary" data-entry="${entry.id}">Dismiss</button>
+        </div>` : ""}</li>`).join("")}</ul>` : '<p class="small">Use Suggest glossary entry to save wording for review.</p>'}
+    </section>`;
+  }
+
+  function glossaryTextSelection() {
+    const range = window.getSelection();
+    const source = main.querySelector(".source");
+    const draft = main.querySelector("#draft");
+    return {
+      source: source?.contains(range?.anchorNode) && source.contains(range.focusNode) ? range.toString().trim() : "",
+      preferred: draft?.value.slice(draft.selectionStart, draft.selectionEnd).trim() || "",
+    };
+  }
+
+  function showGlossaryForm() {
+    const { source, preferred } = glossarySelection || glossaryTextSelection();
+    glossarySelection = undefined;
+    const form = main.querySelector("#glossary-form");
+    form.hidden = false;
+    form.elements.source.value = source.slice(0, 250);
+    form.elements.preferred.value = preferred.slice(0, 250);
+    form.elements[source ? "preferred" : "source"].focus();
+  }
+
   function focusNote(verse) {
     return currentSource().id === sample.id ? focusNotes[verse.number] : "";
   }
@@ -358,7 +443,8 @@
   function matchFilter(verse) {
     const item = decision(verse);
     if (filter === "pending") return item.status !== "approved";
-    if (filter === "flagged" && !isTextSource()) return Boolean(focusNote(verse) || termFlags(verse.source, item.text).length);
+    if (filter === "flagged") return Boolean(glossaryFlags(verse.source, item.text).length ||
+      (!isTextSource() && (focusNote(verse) || termFlags(verse.source, item.text).length)));
     return true;
   }
 
@@ -395,7 +481,7 @@
           <p id="approval-count" class="small">${approved} of ${units(chapter).length} approved</p>
           <label>Show<select id="filter">
             <option value="all">${prose ? "All review items" : "All verses"}</option>
-            ${prose ? "" : '<option value="flagged">Review flags</option>'}
+            <option value="flagged">Review flags</option>
             <option value="pending">Needs approval</option>
           </select></label>
           <div class="verse-list">${list || '<p class="small">No items match.</p>'}</div>
@@ -407,6 +493,7 @@
             ${action(`${finalized ? "Update finalized" : "Finalize"} ${scope}`, "finalize",
               { disabled: approved !== units(chapter).length })}
           </div>
+          ${glossaryPanel()}
         </div>
       </div>`;
   }
@@ -433,6 +520,7 @@
       </div>
       ${focusNote(verse) ? `<p class="flag">${escape(focusNote(verse))}</p>` : ""}
       <div id="term-flags"></div>
+      <div id="glossary-flags"></div>
       ${hasSampleDraft() && verse.alternate ? `<details><summary>Alternate draft · Gemma</summary>
         <p>${escape(verse.alternate)}</p>${action("Use alternate text", "alternate", { secondary: true })}</details>` : ""}
       ${previous || next ? `<details><summary>${prose ? "Neighboring source text" : "Neighboring source verses"}</summary>
@@ -440,6 +528,7 @@
       <div class="actions">
         ${action(prose ? (verse.heading ? "Approve heading" : "Approve paragraph") : "Approve verse", "approve")}
         ${action("Needs revision", "revise", { secondary: true })}
+        ${action("Suggest glossary entry", "suggest-glossary", { secondary: true })}
       </div>
       <p id="review-feedback" class="small" role="status">${escape(feedback)}</p>
     </section>`;
@@ -451,6 +540,11 @@
     if (!box) return;
     const item = decision(verse);
     main.querySelector('[data-action="approve"]').disabled = !item.text.trim();
+    const glossary = glossaryFlags(verse.source, item.text);
+    main.querySelector("#glossary-flags").innerHTML = glossary.length ? `<div class="flag">
+      <strong>Glossary wording</strong><ul>${glossary.map((entry) => `<li>
+        ${entry.kind === "required" ? "Required" : "Preferred"} · ${escape(entry.source)} → ${escape(entry.preferred)}</li>`).join("")}</ul>
+      <p>You can edit the draft or approve it as written.</p></div>` : "";
     if (isTextSource()) return;
     const flags = item.text.trim() ? termFlags(verse.source, item.text) : [];
     const guidance = item.status === "approved"
@@ -467,6 +561,154 @@
       const snapshot = state.reviewData[chapterKey(book.number, entry.number)]?.finalized;
       return snapshot ? [{ book, chapter: entry, snapshot }] : [];
     }));
+  }
+
+  function checkScope(kind, chapters = finalizedChapters()) {
+    const book = findBook(manuscriptBookNumber ?? state.reviewBook);
+    const source = currentSource();
+    const scopedBooks = kind === "book" ? [book] : source.books;
+    const coverage = chapters.filter((entry) => scopedBooks.includes(entry.book));
+    const signature = coverage.map(({ book: entryBook, chapter: entry, snapshot }) =>
+      [entryBook.number, entry.number, snapshot.revision].join("/")).join(",");
+    return {
+      key: [source.id, currentTarget().id, kind, kind === "book" ? book.number : "all"].join("/"),
+      coverage,
+      signature,
+      total: scopedBooks.reduce((count, entry) => count + entry.chapters.length, 0),
+      label: kind === "book" ? book.title : "Manuscript",
+    };
+  }
+
+  function findingExcerpt(book, entry, unit, approved) {
+    const label = isTextSource() ? `${entry.title} · ${unitLabel(unit)}` : `${book.title} ${entry.number}:${unit.number}`;
+    return { book: book.number, chapter: entry.number, unit: unit.number, label, source: unit.source, text: approved.text };
+  }
+
+  function manuscriptFindings(coverage) {
+    const findings = [];
+    const repeated = new Map();
+    const checkTerms = !isTextSource() && currentSource().locale.toLowerCase().split("-")[0] === "en" &&
+      currentTarget().locale.toLowerCase().split("-")[0] === "en";
+    for (const { book, chapter: entry, snapshot } of coverage) {
+      const approvedByNumber = new Map(units(snapshot).map((unit) => [unit.number, unit]));
+      for (const unit of units(entry)) {
+        const approved = approvedByNumber.get(unit.number);
+        if (!approved) continue;
+        if (checkTerms) {
+          const flags = termFlags(unit.source, approved.text);
+          if (flags.length) {
+            findings.push({ title: "Protected wording differs", detail: flags.map((flag) =>
+              `${flag.phrase} appears ${flag.source} time(s) in the source and ${flag.draft} in the approved text.`).join(" "),
+              examples: [findingExcerpt(book, entry, unit, approved)] });
+          }
+        }
+        if (unit.heading) continue;
+        const phrase = unit.source.trim().replace(/\s+/g, " ").toLowerCase();
+        if (phrase.length < 12) continue;
+        const group = repeated.get(phrase) || [];
+        group.push(findingExcerpt(book, entry, unit, approved));
+        repeated.set(phrase, group);
+      }
+    }
+    for (const examples of repeated.values()) {
+      const variants = new Map();
+      for (const example of examples) {
+        const wording = example.text.trim().replace(/\s+/g, " ");
+        if (!variants.has(wording)) variants.set(wording, example);
+      }
+      const sections = new Set(examples.map((example) => `${example.book}/${example.chapter}`));
+      if (variants.size > 1 && sections.size > 1) {
+        findings.push({ title: "Repeated source wording varies", detail: "Compare the approved wording for the same source text across sections.",
+          examples: [...variants.values()] });
+      }
+    }
+    return findings;
+  }
+
+  function checkResults(kind, scope) {
+    const result = state.manuscriptChecks[scope.key];
+    if (!result) return "";
+    const open = result.findings.filter((finding) => !finding.decision || finding.decision === "follow-up").length;
+    return `<section class="check-results">
+      <h3>${kind === "book" ? "Book" : "Global"} findings · ${escape(scope.label)}</h3>
+      <p class="small">${result.count} of ${result.total} finalized ${isTextSource() ? "sections" : "chapters"} checked · ${open} to review</p>
+      ${result.signature !== scope.signature ? '<p class="flag">The finalized text has changed. Run this check again for current findings.</p>' : ""}
+      ${result.findings.length ? result.findings.map((finding, index) => `<details class="finding">
+        <summary>${escape(finding.title)} · ${escape(finding.examples[0].label)} ·
+          ${finding.decision === "keep" ? "Kept as written" : finding.decision === "follow-up" ? "Needs follow-up" : "Pending"}</summary>
+        <p>${escape(finding.detail)}</p>
+        ${finding.examples.map((example, exampleIndex) => `<div class="finding-example">
+          <strong>${escape(example.label)}</strong>
+          <p><strong>Source</strong><br>${escape(example.source)}</p>
+          <p><strong>Approved snapshot</strong><br>${escape(example.text)}</p>
+          <button type="button" class="button secondary" data-action="open-finding" data-kind="${kind}"
+            data-finding="${index}" data-example="${exampleIndex}">Open in Review</button></div>`).join("")}
+        <div class="actions">
+          <button type="button" class="button secondary" data-action="keep-finding" data-kind="${kind}" data-finding="${index}">Keep as written</button>
+          <button type="button" class="button secondary" data-action="follow-finding" data-kind="${kind}" data-finding="${index}">Needs follow-up</button>
+        </div>
+      </details>`).join("") : '<p class="small">No findings from the checks run on this selection.</p>'}
+    </section>`;
+  }
+
+  function manuscriptReview(chapters) {
+    const book = checkScope("book", chapters);
+    const global = checkScope("global", chapters);
+    const scopeName = isTextSource() ? "section" : "chapter";
+    return `<section class="card project-card manuscript-checks" aria-label="Book and global checks">
+      <h2>Book and global checks</h2>
+      <p class="small">Checks use finalized ${scopeName}s for the selected source and translation target. The prototype compares repeated wording${isTextSource() ? "" : " and checks protected wording for English-to-English scripture"}.</p>
+      <label class="form-field">Book to check<select id="manuscript-review-book">${bookOptions(findBook(manuscriptBookNumber ?? state.reviewBook).number)}</select></label>
+      <div class="actions">
+        <div>${action("Run book check", "run-book-check", { disabled: !book.coverage.length })}
+          <p class="small">${book.coverage.length} / ${book.total} finalized</p></div>
+        <div>${action("Run global check", "run-global-check", { disabled: !global.coverage.length })}
+          <p class="small">${global.coverage.length} / ${global.total} finalized</p></div>
+      </div>
+      ${checkResults("book", book)}
+      ${checkResults("global", global)}
+    </section>`;
+  }
+
+  function runManuscriptCheck(kind) {
+    const scope = checkScope(kind);
+    if (!scope.coverage.length) return;
+    if (state.manuscriptChecks[scope.key]?.signature !== scope.signature) {
+      state.manuscriptChecks[scope.key] = {
+        signature: scope.signature, count: scope.coverage.length, total: scope.total,
+        findings: manuscriptFindings(scope.coverage),
+      };
+      save();
+    }
+    const count = state.manuscriptChecks[scope.key].findings.length;
+    notice.textContent = `${kind === "book" ? "Book" : "Global"} check complete. ${count} finding(s).`;
+    render();
+    main.querySelector(`[data-action="run-${kind}-check"]`)?.focus();
+  }
+
+  function reviewFinding(button) {
+    const scope = checkScope(button.dataset.kind);
+    const finding = state.manuscriptChecks[scope.key]?.findings[Number(button.dataset.finding)];
+    if (!finding) return;
+    if (button.dataset.action === "open-finding") {
+      const example = finding.examples[Number(button.dataset.example)];
+      if (!example) return;
+      chooseReview(example.book, example.chapter);
+      selected = example.unit;
+      filter = "all";
+      save();
+      navigate("review");
+      return;
+    }
+    finding.decision = button.dataset.action === "keep-finding" ? "keep" : "follow-up";
+    save();
+    notice.textContent = finding.decision === "keep" ? "Finding marked keep as written." : "Finding marked needs follow-up.";
+    render();
+    const updated = main.querySelector(`[data-action="${button.dataset.action}"][data-kind="${button.dataset.kind}"][data-finding="${button.dataset.finding}"]`);
+    if (updated) {
+      updated.closest("details").open = true;
+      updated.focus();
+    }
   }
 
   function manuscript() {
@@ -494,7 +736,7 @@
             </article></details>`).join("")}`
           : `<p class="muted">Finalize a ${prose ? "section" : "chapter"} in Review to add it to the manuscript.</p>`}
         <div class="actions">${action("Open review", "sample", { secondary: Boolean(chapters.length) })}</div>
-      </section>`;
+      </section> ${manuscriptReview(chapters)}`;
   }
 
   function render({ focus = false } = {}) {
@@ -565,6 +807,8 @@
       chooseReview(state.reviewBook, Number(field.value));
     } else if (["translate-target", "review-target", "manuscript-target"].includes(field.id)) {
       state.targetId = field.value;
+    } else if (field.id === "manuscript-review-book") {
+      manuscriptBookNumber = Number(field.value);
     } else if (field.id === "profile") {
       state.profile = event.target.value;
       save();
@@ -627,6 +871,57 @@
     setTimeout(() => URL.revokeObjectURL(url), 500);
   }
 
+  main.addEventListener("pointerdown", (event) => {
+    if (event.target.closest('[data-action="suggest-glossary"]')) glossarySelection = glossaryTextSelection();
+  });
+
+  main.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (form.id !== "glossary-form") return;
+    event.preventDefault();
+    const source = form.elements.source.value.trim();
+    const preferred = form.elements.preferred.value.trim();
+    const kind = form.elements.kind.value;
+    const entries = glossaryEntries();
+    const duplicate = entries.some((entry) => ["pending", "approved"].includes(entry.status) &&
+      normalizedPhrase(entry.source).toLowerCase() === normalizedPhrase(source).toLowerCase() &&
+      entry.preferred === preferred && entry.kind === kind);
+    if (!source || !preferred || duplicate) {
+      main.querySelector("#glossary-error").textContent = duplicate
+        ? "This glossary entry already exists." : "Enter both a source phrase and preferred wording.";
+      return;
+    }
+    const key = [currentSource().id, currentTarget().id].join("/");
+    state.glossary[key] = [...entries, { id: crypto.randomUUID(), source, preferred, kind, status: "pending" }];
+    save();
+    report("Glossary suggestion saved. Approve the rule to use it in Review.");
+    render();
+    main.querySelector('#review-glossary [data-action="approve-glossary"]')?.focus();
+  });
+
+  function decideGlossaryEntry(button) {
+    const entries = glossaryEntries();
+    const entry = entries.find((candidate) => candidate.id === button.dataset.entry && candidate.status === "pending");
+    if (!entry) return;
+    if (button.dataset.action === "approve-glossary") {
+      const source = normalizedPhrase(entry.source).toLowerCase();
+      for (const prior of entries) {
+        if (prior.status === "approved" && normalizedPhrase(prior.source).toLowerCase() === source) {
+          prior.status = "superseded";
+        }
+      }
+      entry.status = "approved";
+      report("Glossary rule approved for this source and translation target.");
+    } else {
+      entry.status = "dismissed";
+      report("Glossary suggestion dismissed.");
+    }
+    save();
+    render();
+    main.querySelector("#review-glossary h2").setAttribute("tabindex", "-1");
+    main.querySelector("#review-glossary h2").focus();
+  }
+
   main.addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button) return;
@@ -682,6 +977,19 @@
       case "next":
         moveVerse(1);
         return;
+      case "suggest-glossary":
+        showGlossaryForm();
+        return;
+      case "cancel-glossary":
+        main.querySelector("#glossary-form").reset();
+        main.querySelector("#glossary-error").textContent = "";
+        main.querySelector("#glossary-form").hidden = true;
+        main.querySelector('[data-action="suggest-glossary"]')?.focus();
+        return;
+      case "approve-glossary":
+      case "dismiss-glossary":
+        decideGlossaryEntry(button);
+        return;
       case "alternate":
         record(verse.alternate, "edited", "Gemma");
         report("Gemma’s draft is now in the editor.");
@@ -713,6 +1021,17 @@
           units: units(chapter).map((entry) => ({ number: entry.number, text: decision(entry).text })) };
         save();
         navigate("manuscript");
+        return;
+      case "run-book-check":
+        runManuscriptCheck("book");
+        return;
+      case "run-global-check":
+        runManuscriptCheck("global");
+        return;
+      case "open-finding":
+      case "keep-finding":
+      case "follow-finding":
+        reviewFinding(button);
         return;
       case "export":
         if (finalizedChapters().length) exportMarkdown();

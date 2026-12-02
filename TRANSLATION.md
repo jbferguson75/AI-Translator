@@ -7,12 +7,12 @@ Copy the example and edit it for the model tags installed in your Ollama instanc
 ```sh
 cp ai-translator.example.toml ai-translator.toml
 ollama pull qwen3:8b
-ollama pull mistral:latest
+ollama pull ministral-3:8b
 ollama pull gemma3:4b
 ai-translator models --config ai-translator.toml
 ```
 
-The example declares aliases `qwen`, `mistral`, and `gemma`, with a model tag under each alias. It is configured for English simplification at a 4th-grade level. Change `translation.candidate_models` to select which configured aliases produce candidates. Ollama model tags depend on the local install; adjust them to match `ollama list`.
+The example declares aliases `qwen`, `ministral`, and `gemma`, with a model tag under each alias. It is configured for English simplification at a 4th-grade level. Change `translation.candidate_models` to select which configured aliases produce candidates. Ollama model tags depend on the local install; adjust them to match `ollama list`.
 
 ## Generate candidates
 

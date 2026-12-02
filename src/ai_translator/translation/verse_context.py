@@ -3,6 +3,21 @@ from collections.abc import Sequence
 from typing import Any
 
 
+def speaker_voice_notes(entry: dict, source_text: str) -> list[dict]:
+    """Return speaking spans with exact source text, leaving uncertainty for review."""
+    spans = entry.get("speaker_spans", [])
+    if not isinstance(spans, list):
+        return []
+    return [
+        {key: span[key] for key in ("speaker", "source_span", "voice_note")}
+        for span in spans
+        if isinstance(span, dict) and all(
+            isinstance(span.get(key), str) and span[key].strip()
+            for key in ("speaker", "source_span", "voice_note")
+        ) and span["source_span"] in source_text
+    ]
+
+
 def verse_contexts(chunks: Sequence[Any], reference_map: dict | None = None) -> dict:
     """Render nearby source verses from the same chapter, keyed by chunk ID."""
     contexts = {}
@@ -19,10 +34,13 @@ def verse_contexts(chunks: Sequence[Any], reference_map: dict | None = None) -> 
             and (neighbor.locator or {}).get("chapter") == chapter
         ]
         context = {"neighboring_source_verses": neighbors}
-        if reference_map is not None:
-            entry = reference_map.get(chunk.stable_key, {})
+        entry = (reference_map or {}).get(chunk.stable_key, {})
+        notes = speaker_voice_notes(entry, chunk.source_text)
+        if notes:
+            context["speaker_voice_notes"] = notes
+        if "mentions" in entry or reference_map == {}:
             context["chapter_reference"] = {
-                **entry,
+                **{key: value for key, value in entry.items() if key not in {"speaker_spans", "speaker_warning"}},
                 "mentions": [mention for mention in entry.get("mentions", []) if mention.get("referent")],
             }
             contexts[chunk.id] = json.dumps(context, ensure_ascii=False)

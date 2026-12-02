@@ -13,7 +13,9 @@ Approved prior translations that may help maintain consistency:
 $translation_memory
 </translation_memory>
 
+Apply speaker voice notes only to the exact source spans they identify. Keep the narrator and any other speakers distinct.
 Verse locator: $locator
+Source context (JSON): $source_context
 <source_verse>
 $source_text
 </source_verse>

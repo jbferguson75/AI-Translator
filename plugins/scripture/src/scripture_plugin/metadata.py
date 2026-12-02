@@ -13,11 +13,19 @@ class AuthorProfile:
     books: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class SpeakerProfile:
+    name: str
+    voice_profile: str
+    aliases: tuple[str, ...]
+
+
 class ScriptureMetadata:
     """Book-to-author mapping and editorial voice cues, separate from core schema."""
 
-    def __init__(self, profiles: dict[str, AuthorProfile]):
+    def __init__(self, profiles: dict[str, AuthorProfile], speakers: dict[str, SpeakerProfile] | None = None):
         self.profiles = profiles
+        self.speakers = speakers or {}
         self._book_map = {
             self._normalize(book): profile
             for profile in profiles.values()
@@ -41,7 +49,20 @@ class ScriptureMetadata:
                     or any(not isinstance(book, str) or not book.strip() for book in item["books"])):
                 raise ValueError(f"Invalid author metadata entry: {name!r}")
             profiles[name] = AuthorProfile(name, item["voice_profile"], tuple(item["books"]))
-        return cls(profiles)
+        raw_speakers = raw.get("speakers", {})
+        if not isinstance(raw_speakers, dict):
+            raise ValueError("Speaker metadata must contain a 'speakers' object")
+        speakers: dict[str, SpeakerProfile] = {}
+        for name, item in raw_speakers.items():
+            if (not isinstance(name, str) or not name.strip() or not isinstance(item, dict)
+                    or not isinstance(item.get("voice_profile"), str) or not item["voice_profile"].strip()
+                    or not isinstance(item.get("aliases", []), list)
+                    or any(not isinstance(alias, str) or not alias.strip() for alias in item.get("aliases", []))):
+                raise ValueError(f"Invalid speaker metadata entry: {name!r}")
+            speakers[name] = SpeakerProfile(name, item["voice_profile"], tuple(dict.fromkeys(
+                [name, *item.get("aliases", [])],
+            )))
+        return cls(profiles, speakers)
 
     def author_for_book(self, book: str | None) -> AuthorProfile | None:
         if not book:

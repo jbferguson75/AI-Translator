@@ -51,6 +51,7 @@ class EvaluationService:
         plugin_selection: list[str] | tuple[str, ...] | None = None,
         model_selection: list[str] | tuple[str, ...] | None = None,
         chunk_limit: int | None = None,
+        segment_keys: set[str] | None = None,
         progress_callback: Callable[[str], None] | None = None,
     ) -> list[EvaluationCandidateResult]:
         if chunk_limit is not None and chunk_limit < 1:
@@ -62,7 +63,7 @@ class EvaluationService:
         if len({plugin.plugin_id for plugin in plugins}) != len(plugins):
             raise EvaluationConfigurationError("Evaluator plugin selection contains duplicates")
         models = config.resolve_models(model_selection)
-        evaluation_input, translation_id = self._load_input(translation_version_id, chunk_limit)
+        evaluation_input, translation_id = self._load_input(translation_version_id, chunk_limit, segment_keys)
         self._report(progress_callback,
                      f"Evaluating translation version {evaluation_input.translation_version_id}: "
                      f"{len(evaluation_input.segments)} of {evaluation_input.total_segment_count} chunks.")
@@ -126,7 +127,9 @@ class EvaluationService:
                 ))
         return results
 
-    def _load_input(self, version_id: UUID, chunk_limit: int | None) -> tuple[EvaluationInput, UUID]:
+    def _load_input(
+        self, version_id: UUID, chunk_limit: int | None, segment_keys: set[str] | None,
+    ) -> tuple[EvaluationInput, UUID]:
         version = self.session.get(TranslationVersion, version_id)
         if version is None:
             raise EvaluationConfigurationError(f"Translation version {version_id} does not exist")
@@ -141,6 +144,13 @@ class EvaluationService:
         if not rows:
             raise EvaluationConfigurationError("Translation version has no translated segments")
         total_segment_count = len(rows)
+        if segment_keys is not None:
+            unknown = segment_keys - {chunk.stable_key for _, chunk in rows}
+            if unknown:
+                raise EvaluationConfigurationError(f"Unknown segment keys: {', '.join(sorted(unknown))}")
+            if not segment_keys:
+                raise EvaluationConfigurationError("Select at least one segment for evaluation")
+            rows = [(segment, chunk) for segment, chunk in rows if chunk.stable_key in segment_keys]
         if chunk_limit is not None:
             rows = rows[:chunk_limit]
         segments = tuple(EvaluationSegment(

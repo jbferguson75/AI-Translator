@@ -101,3 +101,20 @@ input[type=file]::file-selector-button { margin-right: 9px; padding: 6px 9px; bo
 @media (max-width: 670px) { .review-selection { grid-template-columns: 1fr; } }
 
 @media (min-width: 921px) { .review-selection { grid-template-columns: 1fr 1fr .9fr 1.15fr; } }
+
+.manuscript-checks { margin-top: 17px; }
+.manuscript-checks .actions { gap: 14px; align-items: flex-start; }
+.manuscript-checks .actions p { margin: 4px 0 0; }
+.check-results { margin-top: 16px; padding-top: 15px; border-top: 1px solid var(--border); }
+.finding { background: #f5efe8; border-radius: 7px; padding: 11px 13px; }
+.finding-example { margin-top: 10px; padding: 10px 13px; background: var(--panel); border-radius: 7px; }
+
+.glossary-panel { margin-top: 16px; }
+.glossary-panel input[type=text] { display: block; width: 100%; margin-top: 6px; padding: 9px 10px; border: 1px solid #cfbfb4; border-radius: 7px; color: var(--ink); font: inherit; }
+.glossary-entries { margin: 12px 0 0; padding: 0; list-style: none; }
+.glossary-entries li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.glossary-entries p, .glossary-entries .actions { margin: 4px 0 0; }
+
+.studio-demo-link { color: #f5d8e2; }
+.job-log { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+#live-import input[type=text] { display: block; width: 100%; margin-top: 5px; padding: 8px; border: 1px solid #cfbfb4; border-radius: 7px; }

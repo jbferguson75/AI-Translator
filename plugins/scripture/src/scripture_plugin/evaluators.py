@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from ai_translator.evaluation.plugins import BaseEvaluator
 from ai_translator.evaluation.types import EvaluationInput
+from ai_translator.translation.verse_context import speaker_voice_notes
 
 from .glossary import DoctrineGlossary
 from .metadata import ScriptureMetadata
@@ -77,14 +78,21 @@ class TerminologyDriftEvaluator(BaseEvaluator):
 
 
 class AuthorVoiceEvaluator(BaseEvaluator):
-    def __init__(self, metadata: ScriptureMetadata | None = None):
+    def __init__(self, metadata: ScriptureMetadata | None = None, reference_map: dict | None = None):
         object.__setattr__(self, "metadata", metadata or ScriptureMetadata.load())
+        object.__setattr__(self, "reference_map", reference_map or {})
         super().__init__(
-            plugin_id="scripture.author_voice", version=configured_version(self.metadata),
+            plugin_id="scripture.author_voice", version=configured_version({
+                "authors": configured_version(self.metadata),
+                "speaker_notes": {name: profile.voice_profile for name, profile in self.metadata.speakers.items()},
+                "scope_policy": "speaker-spans-v1",
+            }),
             display_name="Scripture: Author Voice",
             criteria=("Assess whether the translation preserves the supplied author's narrative perspective, "
                       "register, rhetorical stance, and voice cues without imposing a style that is absent from "
-                      "the source. Do not treat author profiles as rigid rules."),
+                      "the source. When speaker voice notes are present, check them only in their exact "
+                      "source spans. Check that the translation preserves the speaker boundaries and "
+                      "point of view. Treat voice notes and author profiles as editorial cues."),
         )
 
     def build_prompt(self, evaluation_input: EvaluationInput) -> str:
@@ -102,6 +110,9 @@ class AuthorVoiceEvaluator(BaseEvaluator):
                 locator["author"] = author
                 if profile:
                     author_profiles[author] = profile.voice_profile
+            notes = speaker_voice_notes(self.reference_map.get(segment.stable_key, {}), segment.source_text)
+            if notes:
+                locator["speaker_voice_notes"] = notes
             enriched.append(replace(segment, locator=locator))
         scoped = evaluation_input.for_segments(tuple(enriched))
         preface = ("Author attribution and profile are heuristic review context; preserve uncertainty and "

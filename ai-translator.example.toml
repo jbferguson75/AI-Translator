@@ -6,14 +6,14 @@ timeout_seconds = 600
 target_locale = "en"
 task_kind = "simplification"
 target_reading_level = "4th grade"
-candidate_models = ["qwen", "mistral", "gemma"]
+candidate_models = ["qwen", "ministral", "gemma"]
 temperature = 0.2
 num_ctx = 8192
 
 [models.qwen]
 name = "qwen3:8b"
 
-[models.mistral]
+[models.ministral]
 name = "ministral-3:8b"
 
 [models.gemma]

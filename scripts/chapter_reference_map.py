@@ -1,6 +1,8 @@
 """Build source-grounded reference notes for a chapter."""
 
 import json
+import re
+from copy import deepcopy
 
 from ai_translator.evaluation.errors import EvaluationOutputError
 from ai_translator.db.models import Chunk
@@ -36,6 +38,18 @@ SCHEMA = {
     "required": ["summary", "references"],
     "additionalProperties": False,
 }
+
+
+def is_actor_question(question, referent):
+    """Accept neutral questions asking for a person or group."""
+    if not isinstance(question, str) or not isinstance(referent, str) or not referent.strip():
+        return False
+    question = question.strip()
+    return bool(
+        re.fullmatch(r"(?:who|whose|whom|(?:to|for|by|from|with|against|of|about) whom)\s+[^?]+\?",
+                     question, re.IGNORECASE)
+        and not re.search(rf"(?<!\w){re.escape(referent.strip())}(?!\w)", question, re.IGNORECASE)
+    )
 
 
 def parse_reference_map(response, verses, *, expected=None):
@@ -80,8 +94,11 @@ def build_reference_map(client, config, judge, verses):
         "Give an exact source phrase including its pronoun and action, identify the role, and name its "
         "referent using the source. Give separate entries for the actor and recipient when needed, "
         "and for a person threatened versus a narrator who speaks later in the same verse. "
-        "For each entry write a short neutral question, such as 'Whose life was threatened?', "
-        "without giving away the answer. Cite an earlier or current verse with a short exact quote "
+        "For each entry ask a short neutral question whose answer is the person or group named "
+        "as the referent. Start with Who, Whose, Whom, or a preposition followed by whom. "
+        "For example: 'Who prayed?', 'Whose life was threatened?', or 'To whom did they speak?' "
+        "Ask only about the role identified in this entry. Keep the answer out of the question. "
+        "Cite an earlier or current verse with a short exact quote "
         "that supports the referent. Leave referent empty if uncertain. Return an empty mentions array "
         "when no reference needs clarification. Use at most four mentions per verse."
     )
@@ -90,9 +107,16 @@ def build_reference_map(client, config, judge, verses):
     if config.num_ctx is not None:
         options.setdefault("num_ctx", config.num_ctx)
     def request(numbers, correction=""):
-        instruction = f"{criteria}\n{correction}\nRequested verses: {numbers}\n{source}"
+        instruction = (f"{criteria}\n{correction}\nRequested verses: {numbers}\n{source}\n"
+                       f"Output one entry for each requested verse {numbers}. The other verses are context. "
+                       "Keep quotes short and verbatim.")
+        schema = deepcopy(SCHEMA)
+        references = schema["properties"]["references"]
+        references.update(minItems=len(numbers), maxItems=len(numbers))
+        references["items"]["properties"]["verse"]["enum"] = numbers
+        references["items"]["properties"]["mentions"]["maxItems"] = 4
         generation = client.generate(model=judge.model_name, prompt=instruction,
-                                     options=options, format=SCHEMA)
+                                     options=options, format=schema)
         return parse_reference_map(generation.response, verses, expected=numbers)
 
     references = []
