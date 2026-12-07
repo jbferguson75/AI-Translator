@@ -375,6 +375,125 @@ def test_speaker_notes_reach_writers_and_existing_voice_evaluator(translation_db
     assert "Preserve parallel lines." in judge.prompts[-1]
 
 
+@pytest.mark.parametrize(("source", "proposal", "input_text", "neighbor", "finding"), [
+    ("He was carried away in a vision.", "I was carried away in a vision.",
+     "Lehi had a vision.", "", "added_first_person"),
+    ("The Jews mocked him because he testified.", "The Jews laughed at me because I testified.",
+     "The Jews laughed at Lehi because he testified.", "", "added_first_person"),
+    ("They sought his life. But behold, I, Nephi, will show you.",
+     "They tried to take my life, and I was afraid. But I, Nephi, will show you.",
+     "They tried to take Lehi's life. But I, Nephi, will show you.", "", "added_first_person"),
+    ("My father taught me in all his learning.",
+     "My dad taught me the Jewish teachings and Egyptian writings.",
+     "My father taught me many things.", "The learning of the Jews and the language of the Egyptians.",
+     "neighbor_claim:Jewish and Egyptian instruction or language"),
+    ("I do not make a full account of what my father wrote.",
+     "I will only write about my own life.",
+     "I won't write everything my father did.", "Then will I make an account of mine own life.",
+     "neighbor_claim:a plan to write about the narrator’s own life"),
+])
+def test_scripture_edit_keeps_input_that_avoids_known_regression(source, proposal, input_text, neighbor, finding):
+    from ai_translator.translation.verse_integrity import select_guarded_verse
+
+    neighbors = [{"reference": "1:1:2", "text": neighbor}]
+    text, fallback, remaining, attempted = select_guarded_verse(
+        source, proposal, [{"text": input_text, "translation_version_id": "draft"}], neighbors,
+    )
+    assert text == input_text
+    assert fallback == "draft"
+    assert not remaining
+    assert [issue["type"] for issue in attempted] == [finding]
+
+
+def test_guarded_fallback_does_not_swap_lord_and_god():
+    from ai_translator.translation.verse_integrity import select_guarded_verse
+
+    text, fallback, _, _ = select_guarded_verse(
+        "Then he prayed to the Lord.", "Then I prayed to the Lord.", [
+            {"text": "Lehi prayed to God.", "translation_version_id": "first"},
+            {"text": "Lehi prayed to the Lord.", "translation_version_id": "second"},
+        ], [],
+    )
+    assert (text, fallback) == ("Lehi prayed to the Lord.", "second")
+
+
+def test_verse_integrity_distinguishes_quotation_and_narrator():
+    from ai_translator.translation.verse_integrity import verse_findings
+
+    source = "And he read, saying: Wo to Jerusalem, for I have seen thine abominations! My father read many things."
+    assert not verse_findings(
+        source, 'Lehi read aloud, “Oh no, Jerusalem! I have seen your sins!” My father read many things.', [],
+    )
+    issue, = verse_findings(source, 'I read this aloud, “I have seen your sins!” My father read many things.', [])
+    assert issue["type"] == "added_first_person"
+    issue, = verse_findings(source, 'Lehi read, “I have seen your sins! My dad read many things.”', [])
+    assert issue["type"] == "quote_absorbs_narration"
+    assert not verse_findings(
+        "I will make an account of mine own life.", "I will write about my own life.",
+        [{"reference": "1:1:17", "text": "I will make an account of mine own life."}],
+    )
+
+
+def test_writer_receives_actor_cues_without_neighbor_facts():
+    from ai_translator.translation.verse_context import writer_verse_context
+
+    context = {"neighboring_source_verses": [{"reference": "1:1:2", "text": "Neighboring text"}],
+               "chapter_reference": {"mentions": [
+                   {"phrase": "he went", "referent": "Lehi", "role": "actor", "evidence_quote": "Other chapter facts"},
+               ]}}
+    assert writer_verse_context(context) == {"chapter_reference": {"mentions": [
+        {"phrase": "he went", "referent": "Lehi", "role": "actor"},
+    ]}}
+    assert "neighboring_source_verses" in writer_verse_context({**context, "unresolved_references": True})
+
+
+def test_refinement_records_the_input_used_when_rejecting_a_regression(translation_db):
+    from ai_translator.translation.refinement import TranslationRefinementService
+
+    session, _project, document, _first = translation_db
+    verse = Chunk(document_id=document.id, stable_key="1:1:2", ordinal=2, source_hash="d" * 64,
+                  source_text="And he saw the heavens open.",
+                  locator={"book": "1 Nephi", "chapter": 1, "verse": 2})
+    session.add(verse)
+    session.commit()
+
+    class Writer(FakeOllama):
+        def generate(self, *, model, prompt, options=None):
+            text = "I saw the heavens open." if "revise one translation" in prompt else "Lehi saw the sky open."
+            return Generation(model, text, None, None, None, None)
+
+    class Judge(FakeOllama):
+        def generate(self, *, model, prompt, options=None, format=None):
+            return Generation(model, '{"score":90,"confidence":1,"reasoning":"Compared."}', None, None, None, None)
+
+    writer = Writer()
+    config = make_config(target_locale="en", task_kind="simplification", target_reading_level="4th grade")
+    original, = TranslationService(session, writer).translate_document(
+        document_id=document.id, target_locale="en", config=config, model_selection=["mistral"],
+    )
+    judge = Judge()
+    evaluation = EvaluationConfig(
+        base_url=judge.base_url, timeout_seconds=1,
+        evaluator_models={"qwen": EvaluatorModel("qwen", "qwen3:8b")},
+        candidate_models=("qwen",), plugin_ids=("fidelity",),
+    )
+    EvaluationService(session, judge).evaluate_translation_version(
+        translation_version_id=original.version_id, config=evaluation,
+    )
+    revised, = TranslationRefinementService(session, writer).refine_version(
+        translation_version_id=original.version_id, config=config, model_selection=["mistral"],
+    )
+    text = session.scalar(select(TranslationSegment.target_text).where(
+        TranslationSegment.translation_version_id == revised.version_id, TranslationSegment.chunk_id == verse.id,
+    ))
+    assert text == "Lehi saw the sky open."
+    manifest = session.get(TranslationVersion, revised.version_id).run_manifest
+    check = next(item for item in manifest["chunks"] if item["stable_key"] == verse.stable_key)["verse_integrity"]
+    assert check["fallback_version_id"] == str(original.version_id)
+    assert check["remaining_findings"] == []
+    assert check["proposal_findings"][0]["type"] == "added_first_person"
+
+
 def test_scripture_simplification_uses_only_neighbors_in_same_chapter(translation_db):
     session, _project, document, _first = translation_db
     for ordinal, chapter, key, source in [

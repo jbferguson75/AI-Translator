@@ -116,5 +116,15 @@ input[type=file]::file-selector-button { margin-right: 9px; padding: 6px 9px; bo
 .glossary-entries p, .glossary-entries .actions { margin: 4px 0 0; }
 
 .studio-demo-link { color: #f5d8e2; }
+.workflow-time { display: flex; flex-wrap: wrap; gap: 4px 10px; font-variant-numeric: tabular-nums; }
+.workflow-time span { color: var(--muted); }
+.step-times { list-style: none; padding: 0; max-height: 240px; overflow: auto; }
+.step-times li { display: flex; justify-content: space-between; gap: 12px; padding: 5px 2px; font-size: .83rem; }
+.step-duration { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--muted); }
 .job-log { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 #live-import input[type=text] { display: block; width: 100%; margin-top: 5px; padding: 8px; border: 1px solid #cfbfb4; border-radius: 7px; }
+
+.connection-list { display: grid; gap: 12px; list-style: none; padding: 0; margin: 14px 0; }
+.connection-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 11px; font-size: .85rem; }
+.connection-list code { overflow-wrap: anywhere; }
+.connection-list li span { color: var(--muted); }

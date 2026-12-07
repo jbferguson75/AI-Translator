@@ -13,17 +13,17 @@ from pathlib import Path
 from threading import Lock, Thread
 from uuid import uuid4
 
+from studio_settings import snapshot_settings
+
 
 COMPLETED = re.compile(r"^.*: completed, version \d+,.*\[id ([0-9a-f-]{36})\]", re.I)
 
 
 class StudioJobs:
-    def __init__(self, root, database, directory, translation_config, evaluation_config):
+    def __init__(self, root, database, directory):
         self.root = root
         self.database = database
         self.directory = directory
-        self.translation_config = translation_config
-        self.evaluation_config = evaluation_config
         self.lock = Lock()
         self.jobs = {}
         self.process = None
@@ -31,8 +31,10 @@ class StudioJobs:
         for path in sorted(directory.glob("*/job.json"), key=lambda item: item.stat().st_mtime):
             job = json.loads(path.read_text(encoding="utf-8"))
             if job["status"] in {"running", "cancelling"}:
-                job.update(status="interrupted", message="The Studio server restarted. Saved candidates remain available.")
-                self._save(job)
+                log = path.with_name("workflow.log")
+                last_activity = max(path.stat().st_mtime, log.stat().st_mtime if log.is_file() else 0)
+                self._finish(job, "interrupted", "The Studio server restarted. Saved candidates remain available.",
+                             finished=datetime.fromtimestamp(last_activity, timezone.utc).isoformat())
             self.jobs[job["id"]] = job
 
     def _save(self, job):
@@ -40,6 +42,14 @@ class StudioJobs:
         pending = destination.with_suffix(".tmp")
         pending.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
         pending.replace(destination)
+
+    def _finish(self, job, status, message, *, finished=None):
+        finished = finished or datetime.now(timezone.utc).isoformat()
+        steps = job.get("steps", [])
+        if steps and steps[-1]["status"] == "running":
+            steps[-1].update(status=status, finished=finished)
+        job.update(status=status, message=message, finished=finished)
+        self._save(job)
 
     def latest(self):
         with self.lock:
@@ -49,7 +59,18 @@ class StudioJobs:
 
     def _view(self, job):
         log = self.directory / job["id"] / "workflow.log"
-        return {**job, "log": str(log), "tail": self._tail(log)}
+        now = datetime.now(timezone.utc).isoformat()
+
+        def elapsed(item, start, active):
+            end = item.get("finished") or (now if active else None)
+            if item.get(start) and end:
+                return max(0, (datetime.fromisoformat(end) - datetime.fromisoformat(item[start])).total_seconds())
+            return None
+
+        active = job["status"] in {"running", "cancelling"}
+        steps = [{**step, "elapsed_seconds": elapsed(step, "started", active)} for step in job.get("steps", [])]
+        return {**job, "elapsed_seconds": elapsed(job, "created", active), "steps": steps,
+                "log": str(log), "tail": self._tail(log)}
 
     @staticmethod
     def _tail(log):
@@ -59,18 +80,21 @@ class StudioJobs:
             stream.seek(max(0, log.stat().st_size - 5000))
             return stream.read().decode("utf-8", errors="replace").splitlines()[-18:]
 
-    def start(self, request):
+    def start(self, request, translation, evaluation, writers, judge):
         with self.lock:
             if any(job["status"] in {"running", "cancelling"} for job in self.jobs.values()):
                 raise ValueError("A Studio job is already running.")
             job = {
                 "id": str(uuid4()), "status": "running", "message": "Starting translation",
                 "completed": 0, "total": len(request["sections"]) * 7,
-                "request": request, "selected": [], "created": datetime.now(timezone.utc).isoformat(),
+                "request": request, "selected": [], "steps": [],
+                "created": datetime.now(timezone.utc).isoformat(),
             }
-            (self.directory / job["id"]).mkdir()
-            self.jobs[job["id"]] = job
+            directory = self.directory / job["id"]
+            directory.mkdir()
+            snapshot_settings(directory, request["target"], translation, evaluation, writers, judge)
             self._save(job)
+            self.jobs[job["id"]] = job
             Thread(target=self._work, args=(job,), daemon=True).start()
             return self._view(job)
 
@@ -101,6 +125,8 @@ class StudioJobs:
             if job["status"] == "cancelling":
                 raise InterruptedError
             job["message"] = label
+            step = {"label": label, "status": "running", "started": datetime.now(timezone.utc).isoformat()}
+            job["steps"].append(step)
             self._save(job)
             process = subprocess.Popen(
                 argv, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -126,9 +152,10 @@ class StudioJobs:
                 raise InterruptedError
             if code or failed or len(ids) < candidates:
                 raise RuntimeError(f"{label} did not complete. See the workflow log.")
+            step.update(status="completed", finished=datetime.now(timezone.utc).isoformat())
             if advance:
                 job["completed"] += 1
-                self._save(job)
+            self._save(job)
         return ids[:candidates] if candidates else ids
 
     def _cli(self, command, *args):
@@ -139,25 +166,12 @@ class StudioJobs:
             executable = [sys.executable, "-m", module]
         return [*executable, *map(str, args), "--database", self.database]
 
-    def _writer_config(self, target, job_directory):
-        source = self.translation_config
-        if target.get("readingLevel"):
-            return source
-        # The CLI inherits a configured reading level when the option is omitted.
-        text = source.read_text(encoding="utf-8")
-        text = re.sub(r"(?m)^\s*target_reading_level\s*=.*$", "", text)
-        # Preserve the semantics of any custom prompt path in the copied configuration.
-        text = re.sub(r'(?m)^(\s*prompt_file\s*=\s*)["\']([^"\']+)["\']',
-                      lambda match: match[1] + json.dumps(str((source.parent / match[2]).resolve())), text)
-        path = job_directory / "translation.toml"
-        path.write_text(text, encoding="utf-8")
-        return path
-
     def _work(self, job):
         request = job["request"]
         directory = self.directory / job["id"]
         try:
-            config = self._writer_config(request["target"], directory)
+            config = directory / "translation.toml"
+            evaluation_config = directory / "evaluation.toml"
             writers = request["writers"]
             judge = request["judge"]
             full = request["profile"] == "comparison"
@@ -175,14 +189,14 @@ class StudioJobs:
                                 [sys.executable, "-u", self.root / "scripts/nephi_chapter1_quality.py", "prepare",
                                  "--database", self.database, "--document", request["document"],
                                  "--output", chapter_map, "--translation-config", config,
-                                 "--evaluation-config", self.evaluation_config, "--models", ",".join(writers),
+                                 "--evaluation-config", evaluation_config, "--models", ",".join(writers),
                                  "--judges", judge, "--fidelity-judge", judge], advance=False)
                 if section.get("book"):
                     self._stage(job, f"{name} · Match speaker voice notes",
                                 [sys.executable, "-u", self.root / "scripts/speaker_voice_map.py",
                                  "--database", self.database, "--document", request["document"],
                                  "--book", section["book"], "--chapter", str(section["number"]),
-                                 "--evaluation-config", self.evaluation_config, "--judge", judge,
+                                 "--evaluation-config", evaluation_config, "--judge", judge,
                                  "--output", chapter_map], advance=False)
                 context = ["--chapter-map", chapter_map] if chapter_map.is_file() else []
                 drafts = self._stage(job, f"{name} · Generate drafts", self._cli(
@@ -192,19 +206,19 @@ class StudioJobs:
                     "--models", ",".join(writers), "--verbose"), candidates=2)
                 for index, version in enumerate(drafts):
                     self._stage(job, f"{name} · Evaluate {writers[index]} draft", self._cli(
-                        "ai-translator", "evaluate", version, "--config", self.evaluation_config,
+                        "ai-translator", "evaluate", version, "--config", evaluation_config,
                         "--models", judge, "--plugins", plugins, "--verbose"))
                 revised = []
                 for index, version in enumerate(drafts):
                     refiners = writers if full else [writers[index]]
                     revised.extend(self._stage(job, f"{name} · Refine {writers[index]} draft", self._cli(
-                        "ai-translator", "refine", version, "--config", config, "--evaluation-config", self.evaluation_config,
+                        "ai-translator", "refine", version, "--config", config, "--evaluation-config", evaluation_config,
                         "--models", ",".join(refiners), "--evaluator-models", judge,
                         *revision_plugins, "--verbose"), candidates=len(refiners)))
                 synthesizers = writers if full else writers[:1]
                 syntheses = self._stage(job, f"{name} · Synthesize drafts", self._cli(
                     "ai-translator", "synthesize", *revised, "--config", config, "--evaluation-config",
-                    self.evaluation_config, "--models", ",".join(synthesizers), "--evaluator-models", judge,
+                    evaluation_config, "--models", ",".join(synthesizers), "--evaluator-models", judge,
                     *revision_plugins, "--verbose"), candidates=len(synthesizers))
                 primary = syntheses[0]
                 self._stage(job, f"{name} · Save synthesis comparison", self._cli(
@@ -216,14 +230,14 @@ class StudioJobs:
                     self._stage(job, f"{name} · Verify and repair verse findings",
                                 [sys.executable, "-u", self.root / "scripts/nephi_chapter1_quality.py", "check",
                                  "--database", self.database, "--candidate", primary, "--output", report,
-                                 "--translation-config", config, "--evaluation-config", self.evaluation_config,
+                                 "--translation-config", config, "--evaluation-config", evaluation_config,
                                  "--models", ",".join(writers), "--judges", judge, "--fidelity-judge", judge],
                                 advance=False)
                     primary = json.loads(report.read_text(encoding="utf-8"))["selected_version_id"]
                 if section.get("book"):
                     if not full:
                         self._stage(job, f"{name} · Check doctrine and voice", self._cli(
-                            "scripture", "evaluate", primary, "--config", self.evaluation_config,
+                            "scripture", "evaluate", primary, "--config", evaluation_config,
                             "--models", judge, "--plugins", "scripture.doctrinal_consistency,scripture.author_voice",
                             "--verbose"), advance=False)
                     self._stage(job, f"{name} · Scan glossary wording", self._cli(
@@ -231,7 +245,7 @@ class StudioJobs:
                         "--output", directory / f"{primary}-glossary-scan.md"), advance=False)
                     self._stage(job, f"{name} · Scripture checks", self._cli(
                         "scripture", "review", "all", primary, "--levels", "2" if specialized_quality else "1,2",
-                        "--config", self.evaluation_config, "--models", judge, "--verbose"))
+                        "--config", evaluation_config, "--models", judge, "--verbose"))
                 else:
                     with self.lock:
                         job["completed"] += 1  # Synthesis already evaluates fidelity and readability.
@@ -239,11 +253,14 @@ class StudioJobs:
                     job["selected"].append({"section": section["id"], "primary": primary, "alternate": alternate})
                     self._save(job)
             with self.lock:
-                job.update(status="completed", message="Translation completed. Open Review to compare the saved candidates.")
-                self._save(job)
-        except (Exception, InterruptedError) as error:
+                if job["status"] == "cancelling":
+                    raise InterruptedError
+                self._finish(job, "completed", "Translation completed. Open Review to compare the saved candidates.")
+        except Exception as error:
             with self.lock:
+                if self.process is not None and self.process.poll() is None:
+                    self._terminate(self.process)
+                self.process = None
                 cancelled = isinstance(error, InterruptedError) or job["status"] == "cancelling"
-                job.update(status="cancelled" if cancelled else "failed",
-                           message="Job stopped. Saved candidates remain available." if cancelled else str(error))
-                self._save(job)
+                self._finish(job, "cancelled" if cancelled else "failed",
+                             "Job stopped. Saved candidates remain available." if cancelled else str(error))

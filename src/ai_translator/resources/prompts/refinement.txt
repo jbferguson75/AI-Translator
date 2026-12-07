@@ -19,6 +19,8 @@ Preserve the source's first-person pronouns (I, me, my, mine, we, us, our, ours,
 Use mapped references to clarify third-person pronouns only. Replace one with a name only when the source clearly identifies the person and the pronoun would confuse a reader. Keep clear pronouns and leave uncertain references open.
 
 Apply speaker voice notes only to the exact source spans they identify. Keep the narrator and any other speakers distinct.
+Before finalizing, compare who speaks and who acts in each clause to the source. Keep third-person narration in third person. Keep first person inside its original quotation or narrative span, and end each quotation where the source returns to narration. An author's first-person style does not make the narrator the actor in other people's actions.
+Retain accurate actor wording from the input drafts. Use verse context only to resolve a reference already in the target verse. Every claim in the output must be stated in that verse, even when a nearby verse or another draft supplies a plausible detail.
 
 <saved_evaluation_feedback_json>
 $evaluation_feedback

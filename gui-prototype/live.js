@@ -23,13 +23,16 @@
       `<button type="button" class="button${secondary?" secondary":""}" data-live="${action}"${disabled?" disabled":""}>${text}</button>`;
     const field = (label,id,choices,value,disabled=false) => `<label>${label}<select id="${id}"${disabled?" disabled":""}>
       ${choices.map(([id,label])=>`<option value="${esc(id)}"${id===value?" selected":""}>${esc(label)}</option>`).join("")}</select></label>`;
-    const pages = ["translate","review","manuscript"];
+    const nav = document.querySelector("nav");
+    nav.insertAdjacentHTML("beforeend", '<button type="button" data-screen="settings"><span aria-hidden="true">⚙</span> Settings</button>');
+    const pages = ["translate","review","manuscript","settings"];
     let screen = pages.includes(location.hash.slice(1)) ? location.hash.slice(1) : "translate";
     let documentId = catalog.documents.find(d=>d.id===saved.document)?.id || catalog.documents[0]?.id;
     let targetId = targets.find(t=>t.id===saved.target)?.id || targets[0].id;
     let sections=[], book="", first, last, sectionId, review, versions, versionId, alternateId, cursor=0, manuscript=[];
     let profile="standard", job=catalog.job, message="", busy=false, generation=0, bookCheck="", reviewFilter="all";
     let selectedGlossaryText="";
+    let studioSettings, modelSelection;
     const source = () => catalog.documents.find(d=>d.id===documentId);
     const target = () => targets.find(t=>t.id===targetId);
     const scope = () => ({document:documentId,target:targetId,section:sectionId});
@@ -51,6 +54,40 @@
       return `<div class="fields">${field("Source","live-document",catalog.documents.map(d=>[d.id,d.title]),documentId,disabled)}
         ${field("Translate to","live-target",targetOptions(),targetId,disabled)}</div>`;
     }
+    const modelLabel = model => model.id===model.tag ? model.tag : `${model.id} · ${model.tag}`;
+    const selectedTag = (provider, alias) => provider.models.find(model=>model.id===alias)?.tag ?? alias;
+
+    function settingsScreen() {
+      if (!studioSettings) return `<section class="card"><p>Studio could not load the model configuration.</p></section>`;
+      const modelField = (label, role, provider) => field(label, `live-model-${role}`,
+        [["","Choose a model"],...provider.models.map(model=>[model.id,
+          `${modelLabel(model)}${model.installed===false?" (missing from Ollama)":""}`])], modelSelection[role]);
+      const connection = (label, provider) => `<li>
+        <strong>${label}</strong><code>${esc(provider.endpoint)}</code>
+        <span>${provider.reachable==null?"Not checked":provider.reachable?"Connected":"Unreachable"}</span>
+      </li>`;
+      const complete = Object.values(modelSelection).every(Boolean);
+      return `<div class="split"><section class="card"><h2>Workflow models</h2>
+        <form id="live-model-settings">
+          <div class="fields form-field">${modelField("Primary writer","primary",studioSettings.writers)}
+          ${modelField("Alternate writer","alternate",studioSettings.writers)}</div>
+          <div class="form-field">${modelField("Judge","judge",studioSettings.judge)}</div>
+          <div class="actions"><button type="submit" class="button"${complete?"":" disabled"}>Save models</button></div>
+        </form></section>
+        <section class="card"><h2>Ollama connections</h2>
+          <ul class="connection-list">${connection("Writers",studioSettings.writers)}${connection("Judge",studioSettings.judge)}</ul>
+          <div class="actions">${button("Check connections","check-models",false,true)}</div>
+          <p class="small">Checking lists installed models on the configured endpoints.</p>
+        </section></div>`;
+    }
+
+    function modelSummary() {
+      if (!studioSettings) return "";
+      const {selection,writers,judge} = studioSettings;
+      if (!Object.values(selection).every(Boolean)) return "";
+      return `<p class="small">Primary ${esc(selectedTag(writers,selection.primary))} ·
+        Alternate ${esc(selectedTag(writers,selection.alternate))} · Judge ${esc(selectedTag(judge,selection.judge))}</p>`;
+    }
     function translate() {
       const available = bookSections();
       const start = available.findIndex(s=>s.id===first);
@@ -61,7 +98,7 @@
         ${books().length?`<div class="form-field">${field("Book","live-book",books().map(b=>[b,b]),book,active())}</div>
           <div class="fields form-field">${field("From chapter","live-first",available.map(s=>[s.id,s.title]),first,active())}
           ${field("Through chapter","live-last",available.slice(Math.max(0,start)).map(s=>[s.id,s.title]),last,active())}</div>`:""}
-        ${source()?`<div class="form-field">${field("Workflow","live-profile",[["standard","Standard"],["comparison","Full comparison"]],profile,active())}</div>
+        ${source()?`${modelSummary()}<div class="form-field">${field("Workflow","live-profile",[["standard","Standard"],["comparison","Full comparison"]],profile,active())}</div>
           <p class="small">${scopeSize} ${books().length?"verses":"paragraph chunks"}</p><div class="actions">${button("Start translation","start",active()||!scopeSize)}</div>`:""}
         <details><summary>Import a source</summary><form id="live-import" class="form-field">
           ${field("Project","live-project", [["","New project"],...catalog.projects.map(p=>[p.id,p.name])],catalog.projects[0]?.id || "")}
@@ -71,18 +108,42 @@
           <div class="actions"><button type="submit" class="button">Import into database</button></div></form></details></section>
         <section class="card" id="live-progress" aria-label="Workflow progress"></section></div>`;
     }
+    function formatDuration(seconds) {
+      const total = Math.floor(seconds);
+      const hours = Math.floor(total / 3600);
+      const minutes = Math.floor(total / 60) % 60;
+      const short = total % 60;
+      return [hours && `${hours}h`, (hours || minutes) && `${minutes}m`, `${short}s`]
+        .filter(Boolean).join(" ");
+    }
     function renderProgress() {
       const box = main.querySelector("#live-progress");
       if (!box) return;
       if (!job) { box.innerHTML = "<h2>Workflow progress</h2><p class='small'>No Studio job has been started.</p>"; return; }
       const percent = Math.min(100, Math.round(job.completed / job.total * 100));
+      const steps = job.steps || [];
+      const models = job.request.models;
+      const currentStep = steps.find(step=>step.status==="running");
+      const timingLabel = active() ? "Elapsed" : job.status==="interrupted" ? "Recorded time" : "Total time";
+      const timingsOpen = box.querySelector("#live-step-times")?.open ?? true;
+      const logOpen = box.querySelector("#live-log")?.open;
+      const listScroll = box.querySelector(".step-times")?.scrollTop ?? 0;
       box.innerHTML = `<div class="section-heading"><h2>Workflow progress</h2><strong class="percent">${percent}%</strong></div>
         <progress value="${percent}" max="100" aria-label="Completed stage progress"></progress>
         <p class="small" role="status">${esc(job.status)} · ${esc(job.message)}</p>
         <p class="small">${job.completed} of ${job.total} stages completed · ${esc(job.request.target.label)}</p>
+        ${models?`<p class="small">Primary ${esc(models.primary.tag)} · Alternate ${esc(models.alternate.tag)} · Judge ${esc(models.judge.tag)}</p>`:""}
+        ${job.elapsed_seconds!=null?`<p class="workflow-time"><strong>${timingLabel}</strong> ${formatDuration(job.elapsed_seconds)}
+          ${currentStep?`<span>Current step ${formatDuration(currentStep.elapsed_seconds)}</span>`:""}</p>`:""}
         <div class="actions">${active()?button("Stop job","cancel",job.status==="cancelling",true):""}${job.selected.length?button("Open results in Review","results"):""}</div>
-        <details${box.querySelector("details")?.open?" open":""}><summary>Latest log output</summary>
+        ${steps.length?`<details id="live-step-times"${timingsOpen?" open":""}><summary>Step timings</summary>
+          <ul class="step-times">${steps.map(step=>`<li><span>${esc(step.label)}</span>
+            <span class="step-duration">${formatDuration(step.elapsed_seconds)}${step.status==="completed"?"":` · ${esc(step.status)}`}</span></li>`).join("")}</ul>
+          </details>`:""}
+        <details id="live-log"${logOpen?" open":""}><summary>Latest log output</summary>
           <pre class="job-log">${esc(job.tail.join("\n"))}</pre><p class="small">${esc(job.log)}</p></details>`;
+      const list = box.querySelector(".step-times");
+      if (list) list.scrollTop = listScroll;
     }
 
     function glossaryPanel() {
@@ -189,18 +250,22 @@
             || '<p class="small">No repeated wording differences found.</p>'}</section>`;
       }).join("");
       return `<section class="card project-card">${selectors()}<p>${manuscript.length} of ${sections.length} sections finalized.</p>
-        ${manuscript.length?button("Export Markdown","export"):""}
+        ${manuscript.length?`<div class="actions">
+          ${button("Export Markdown","export")}
+          ${catalog.staticReaderExport?button("Export HTML reader","export-html",false,true):""}
+        </div>`:""}
         ${manuscript.map(s=>`<details><summary>${esc(s.title)}</summary><article class="manuscript-copy">${s.items.map(e=>
           `<p>${e.verse!=null?`<sup>${esc(e.verse)}</sup>`:""}${esc(e.text)}</p>`).join("")}</article></details>`).join("")}</section>
         <section class="card project-card manuscript-checks"><h2>Book and global checks</h2><p class="small">Compare repeated wording in finalized text.</p>
         ${books().length?field("Book to check","live-check-book",books().map(b=>[b,b]),bookCheck):""}
         <div class="actions">${button("Run book check","book-check",!finalizedFor("book").length)}${button("Run global check","global-check",!manuscript.length)}</div>${checks}</section>`;
     }
-    const content={translate,review:reviewScreen,manuscript:manuscriptScreen};
+    const content={translate,review:reviewScreen,manuscript:manuscriptScreen,settings:settingsScreen};
     const descriptions={
       translate:["Translate","Choose a source and target, then run the CLI workflow."],
       review:["Review","Choose a saved database version and compare it with the source."],
       manuscript:["Manuscript","Preview and export the finalized sections for this target."],
+      settings:["Settings","Choose the models Studio uses for new translation runs."],
     };
     function render() {
       for(const nav of document.querySelectorAll("nav [data-screen]")) {
@@ -240,13 +305,17 @@
     async function go(page) {
       screen=page; message="";
       if(location.hash!==`#${page}`) history.pushState(null,"",`#${page}`);
+      if(page==="settings" || page==="translate") {
+        studioSettings=await api("settings");
+        modelSelection={...studioSettings.selection};
+      }
       if(page==="review")await loadReview();
       if(page==="manuscript")manuscript=documentId?await api("manuscript",scope()):[];
     }
     function remember() {
       saved.document=documentId; saved.target=targetId; saved.section=sectionId; save();
     }
-    document.querySelector("nav").addEventListener("click",event=>{
+    nav.addEventListener("click",event=>{
       const nav=event.target.closest("[data-screen]");
       if(nav)void perform(()=>go(nav.dataset.screen));
     });
@@ -256,6 +325,13 @@
     });
     main.addEventListener("change",event=>{
       const {id,value}=event.target;
+      const role = id.startsWith("live-model-") ? id.slice("live-model-".length) : "";
+      if (["primary","alternate","judge"].includes(role)) {
+        modelSelection[role]=value;
+        const submit=main.querySelector("#live-model-settings button[type=submit]");
+        submit.disabled=!Object.values(modelSelection).every(Boolean);
+        return;
+      }
       if(!["live-document","live-target","live-section","live-book","live-first","live-last","live-profile","live-version",
         "live-alternate","live-filter","live-check-book"].includes(id))return;
       void perform(async()=>{
@@ -285,6 +361,11 @@
     });
     main.addEventListener("submit",event=>{
       const form=event.target; event.preventDefault();
+      if(form.id==="live-model-settings")void perform(async()=>{
+        studioSettings=await api("settings-save",modelSelection);
+        modelSelection={...studioSettings.selection};
+        message="Models saved for new runs.";
+      });
       if(form.id==="live-import")void perform(async()=>{
         const file=form.elements.file.files[0];
         if(!file)return;
@@ -309,8 +390,18 @@
     function exportManuscript() {
       const body=[`# ${source().title} · ${target().label}`, ...manuscript.flatMap(part=>
         [...(part.book?[`## ${part.title}`]:[]),...part.items.map(e=>e.verse!=null?`**${e.verse}.** ${e.text}`:e.text)])].join("\n\n")+"\n";
-      const url=URL.createObjectURL(new Blob([body],{type:"text/markdown;charset=utf-8"}));
-      const link=document.createElement("a");link.href=url;link.download=`translation-studio-${targetId}.md`;
+      downloadFile(new Blob([body],{type:"text/markdown;charset=utf-8"}),`translation-studio-${targetId}.md`);
+    }
+    async function exportReader() {
+      const response=await fetch("/api/export-html",{method:"POST",
+        headers:{"Content-Type":"application/json"},body:JSON.stringify(scope())});
+      if(!response.ok)throw Error((await response.json()).error);
+      downloadFile(await response.blob(),`translation-reader-${targetId}.zip`);
+      message="HTML reader downloaded. Extract the ZIP and open index.html.";
+    }
+    function downloadFile(blob,name) {
+      const url=URL.createObjectURL(blob);
+      const link=document.createElement("a");link.href=url;link.download=name;
       link.click();setTimeout(()=>URL.revokeObjectURL(url),500);
     }
     main.addEventListener("click",event=>{
@@ -339,6 +430,7 @@
         switch(clicked.dataset.live){
           case "start":job=await api("start",{...scope(),first,last,profile});break;
           case "cancel":job=await api("cancel");break;
+          case "check-models":studioSettings=await api("settings-check");break;
           case "results":
             documentId=job.request.document;targetId=job.request.target.id;sectionId=job.selected[0].section;
             await loadSections();remember();await go("review");break;
@@ -359,22 +451,34 @@
           case "book-check":runCheck("book");break;
           case "global-check":runCheck("global");break;
           case "export":exportManuscript();break;
+          case "export-html":await exportReader();break;
         }
       });
     });
     sectionId=saved.section;
     void perform(async()=>{await loadSections();await go(screen);});
-    setInterval(async()=>{
-      if(!active()||busy)return;
+    let checkingProgress=false;
+    async function refreshProgress() {
+      if(screen!=="translate" || document.hidden || busy || checkingProgress)return;
       const started=generation;
+      checkingProgress=true;
       try{
         const latest=await api("progress");
-        if(started!==generation || busy || !latest)return;
+        if(started!==generation || busy || screen!=="translate")return;
         const wasActive=active();
+        const changed=job?.id!==latest?.id || job?.status!==latest?.status;
         job=latest;
-        if(screen==="translate"){if(wasActive!==active())render();else renderProgress();}
+        if(wasActive!==active())render();
+        else if(changed || active())renderProgress();
       }catch{}
-    },2000);
+      finally{checkingProgress=false;}
+    }
+    async function pollProgress() {
+      await refreshProgress();
+      setTimeout(pollProgress,active()?2000:5000);
+    }
+    setTimeout(pollProgress,5000);
+    document.addEventListener("visibilitychange",()=>void refreshProgress());
 
   };
 })();

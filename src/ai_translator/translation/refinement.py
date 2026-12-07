@@ -4,7 +4,7 @@ import hashlib
 import json
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 from uuid import UUID
@@ -32,7 +32,8 @@ from .config import ModelConfig, TranslationConfig
 from .errors import OllamaError, TranslationError
 from .ollama import Generation, OllamaClient
 from .prompts import PromptTemplateManager, sha256_text
-from .verse_context import verse_contexts
+from .verse_context import verse_contexts, writer_verse_context
+from .verse_integrity import english_scripture, select_guarded_verse
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +258,9 @@ class TranslationRefinementService:
         generated: list[tuple[_InputSegment, Generation, str, dict[str, Any]]] = []
         attempted_prompts: list[dict[str, Any]] = []
         responses: list[dict[str, Any]] = []
+        check_boundaries = english_scripture(
+            translation.document.domain, translation.document.source_locale, translation.target_locale,
+        )
         error: str | None = None
         self._report(progress_callback,
                      f"[{model_index}/{model_count}] {model.alias}: {operation} over "
@@ -275,6 +279,7 @@ class TranslationRefinementService:
                  "text": segment.targets[version.id]}
                 for version in versions if version.id in segment.targets
             ]
+            verse = json.loads(source_context.get(chunk.id, "{}"))
             prompt_values = {
                 "source_locale": translation.document.source_locale,
                 "target_locale": translation.target_locale,
@@ -291,7 +296,7 @@ class TranslationRefinementService:
                 }, ensure_ascii=False, sort_keys=True),
                 "locator": json.dumps(chunk.locator or {}, ensure_ascii=False, sort_keys=True),
                 "source_text": segment.source_text,
-                "source_context": source_context.get(chunk.id, "{}"),
+                "source_context": json.dumps(writer_verse_context(verse), ensure_ascii=False),
                 "candidate_text": candidate_texts[0]["text"] if candidate_texts else "",
                 "candidate_translations": json.dumps(candidate_texts, ensure_ascii=False, sort_keys=True),
                 "evaluation_feedback": self._render_feedback(feedback_items, options.get("num_ctx")),
@@ -343,6 +348,20 @@ class TranslationRefinementService:
                              f"[{model_index}/{model_count}] {model.alias} chunk "
                              f"{index}/{len(segments)} failed: {error}")
                 break
+            if check_boundaries and (chunk.locator or {}).get("verse") is not None:
+                text, fallback, issues, proposal_issues = select_guarded_verse(
+                    segment.source_text, generation.response, candidate_texts, verse.get("neighboring_source_verses", []),
+                )
+                if proposal_issues:
+                    audit_item["verse_integrity"] = {
+                        "proposal_hash": sha256_text(generation.response),
+                        "proposal_findings": proposal_issues,
+                        "fallback_version_id": fallback,
+                        "remaining_findings": issues,
+                    }
+                if fallback:
+                    generation = replace(generation, response=text)
+                    self._report(progress_callback, f"{chunk.stable_key}: kept an input draft after a verse integrity check.")
             generated.append((segment, generation, prompt_hash_for_chunk, audit_item))
             responses.append({
                 "chunk_id": str(chunk.id),

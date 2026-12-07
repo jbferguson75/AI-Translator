@@ -18,6 +18,22 @@ def speaker_voice_notes(entry: dict, source_text: str) -> list[dict]:
     ]
 
 
+def writer_verse_context(context: dict) -> dict:
+    """Give writers the resolved references without supplying nearby facts as drafting material."""
+    chapter_reference = context.get("chapter_reference")
+    context = dict(context)
+    unresolved = context.pop("unresolved_references", False)
+    if chapter_reference is None:
+        return context
+    if not unresolved:
+        context.pop("neighboring_source_verses", None)
+    context["chapter_reference"] = {"mentions": [
+        {key: mention[key] for key in ("phrase", "role", "referent") if key in mention}
+        for mention in chapter_reference["mentions"]
+    ]}
+    return context
+
+
 def verse_contexts(chunks: Sequence[Any], reference_map: dict | None = None) -> dict:
     """Render nearby source verses from the same chapter, keyed by chunk ID."""
     contexts = {}
@@ -39,6 +55,8 @@ def verse_contexts(chunks: Sequence[Any], reference_map: dict | None = None) -> 
         if notes:
             context["speaker_voice_notes"] = notes
         if "mentions" in entry or reference_map == {}:
+            if any(not mention.get("referent") for mention in entry.get("mentions", [])):
+                context["unresolved_references"] = True
             context["chapter_reference"] = {
                 **{key: value for key, value in entry.items() if key not in {"speaker_spans", "speaker_warning"}},
                 "mentions": [mention for mention in entry.get("mentions", []) if mention.get("referent")],

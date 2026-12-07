@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import re
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,24 +16,25 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from ai_translator.db.models import Book, Chapter, Chunk, Document, Project, PublishedOutput, Translation, TranslationSegment, TranslationVersion
+from ai_translator.db.models import Chunk, Document, Project, PublishedOutput, Translation, TranslationSegment, TranslationVersion
 from ai_translator.db.session import make_engine, make_session_factory, sqlite_url
-from ai_translator.evaluation.config import EvaluationConfig
 from ai_translator.evaluation.errors import EvaluationError
 from ai_translator.glossary.service import GlossaryService
 from ai_translator.importing.errors import SourceImportError
 from ai_translator.importing.services import SourceImportService
 from ai_translator.review.service import HumanReviewService
-from ai_translator.translation.config import TranslationConfig
 from ai_translator.translation.errors import TranslationError
-from ai_translator.translation.verse_context import speaker_voice_notes
+from ai_translator.translation.verse_context import speaker_voice_notes, verse_contexts
+from ai_translator.translation.verse_integrity import english_scripture, verse_findings
 
+from manuscript import PUBLISH_FORMAT, document_sections, finalized_manuscript, translation_target
+from static_reader import build_reader_archive
 from studio_jobs import StudioJobs
+from studio_settings import StudioSettings, model_key, public_endpoint
 
 
 STATIC = Path(__file__).resolve().parent
 ROOT = STATIC.parent
-PUBLISH_FORMAT = "studio-section-v1"
 STUDIO_REVIEW = "Translation Studio"
 ASSETS = {
     "index.html", "app.js", "styles.css", "plain-text.js", "sample-chapter.js",
@@ -43,18 +45,11 @@ ASSETS = {
 class Studio:
     def __init__(self, database, translation, evaluation, runs):
         self.sessions = make_session_factory(make_engine(database))
-        self.translation_config = translation
-        self.evaluation_config = evaluation
-        self.jobs = StudioJobs(ROOT, database, runs, translation, evaluation)
+        self.jobs = StudioJobs(ROOT, database, runs)
+        self.settings = StudioSettings(runs / "settings.json", translation, evaluation)
         self.writes = Lock()
 
-    @staticmethod
-    def target(key):
-        options = json.loads((STATIC / "translation-options.json").read_text(encoding="utf-8"))
-        entry = next((item for item in options if item["id"] == key), None)
-        if not entry:
-            raise ValueError("Select a configured translation target.")
-        return entry
+    target = staticmethod(translation_target)
 
     @staticmethod
     def require(session, model, key, label):
@@ -72,19 +67,12 @@ class Studio:
                            "kind": "scripture" if d.domain == "scripture" else "text",
                            "project": str(d.project_id)} for d in docs],
             "job": self.jobs.latest(),
+            "staticReaderExport": True,
         }
 
     def sections(self, session, data):
         document = self.require(session, Document, data["document"], "Source document")
-        if document.domain != "scripture":
-            return [{"id": "whole", "title": "Whole text",
-                     "count": session.scalar(select(func.count()).select_from(Chunk).where(Chunk.document_id == document.id))}]
-        rows = session.execute(select(Book, Chapter, func.count(Chunk.id)).join(Chapter, Chapter.book_id == Book.id)
-                               .join(Chunk, Chunk.chapter_id == Chapter.id).where(Book.document_id == document.id)
-                               .group_by(Book.id, Chapter.id).order_by(Book.ordinal, Chapter.ordinal))
-        return [{"id": str(chapter.id), "book": book.title, "number": chapter.ordinal,
-                 "title": f"{book.title} {chapter.ordinal}", "count": count}
-                for book, chapter, count in rows]
+        return document_sections(session, document)
 
     def import_source(self, session, data):
         text = data.get("text")
@@ -211,16 +199,23 @@ class Studio:
             raise ValueError("This version does not cover the full section.")
         findings = self._saved_findings(document, version)
         reference_map = (version.run_manifest or {}).get("chapter_reference_map", {})
+        contexts = (verse_contexts([chunk for chunk, _ in rows])
+                    if english_scripture(document.domain, document.source_locale, target["locale"]) else {})
         items = []
         for chunk, text in rows:
             event = events.get(chunk.id)
             context = reference_map.get(chunk.stable_key, {})
+            candidate = event.candidate_text if event else text
             warnings = list(findings.get(chunk.stable_key, []))
+            if chunk.id in contexts:
+                neighbors = json.loads(contexts[chunk.id])["neighboring_source_verses"]
+                warnings.extend(issue["description"] for issue in verse_findings(chunk.source_text, candidate, neighbors))
+                warnings = list(dict.fromkeys(warnings))
             if context.get("speaker_warning"):
                 warnings.append(context["speaker_warning"])
             items.append({"id": str(chunk.id), "key": chunk.stable_key, "source": chunk.source_text,
                           "label": f"{section['title']}:{chunk.locator['verse']}" if section.get("book") else f"Paragraph {chunk.ordinal}",
-                          "text": event.candidate_text if event else text, "alternate": alternate.get(chunk.id),
+                          "text": candidate, "alternate": alternate.get(chunk.id),
                           "status": event.status if event else "pending", "event": str(event.review_event_id) if event else None,
                           "proposal": event.correction if event and event.status == "needs_revision" else None,
                           "findings": warnings, "speakerNotes": speaker_voice_notes(context, chunk.source_text)})
@@ -292,30 +287,13 @@ class Studio:
 
     def manuscript(self, session, data):
         document = self.require(session, Document, data["document"], "Source document")
+        return finalized_manuscript(session, document, self.target(data["target"]))
+
+    def export_html(self, session, data):
+        document = self.require(session, Document, data["document"], "Source document")
         target = self.target(data["target"])
-        sections = self.sections(session, data)
-        rows = session.scalars(select(PublishedOutput).join(TranslationVersion).join(Translation)
-            .where(PublishedOutput.document_id == document.id, PublishedOutput.output_format == PUBLISH_FORMAT,
-                   *self._version_filters(document, target))
-            .order_by(PublishedOutput.published_at.desc(), PublishedOutput.id.desc())).all()
-        published = {}
-        for row in rows:
-            published.setdefault(row.artifact_uri, row)
-        manuscript = []
-        scripture = document.domain == "scripture"
-        for section in sections:
-            row = published.get(f"studio-section:{section['id']}")
-            if row is None:
-                continue
-            version = session.get(TranslationVersion, row.translation_version_id)
-            items = []
-            for chunk, text in self._segment_rows(session, version, document, section):
-                verse = chunk.locator["verse"] if scripture else None
-                label = f"{section['title']}:{verse}" if verse is not None else f"Paragraph {chunk.ordinal}"
-                items.append({"id": str(chunk.id), "source": chunk.source_text, "text": text,
-                              "label": label, "verse": verse})
-            manuscript.append({**section, "published": str(row.id), "items": items})
-        return manuscript
+        sections = finalized_manuscript(session, document, target)
+        return build_reader_archive(document.title, document.source_locale, target, sections)
 
     @staticmethod
     def glossary_entries(session, document, target):
@@ -358,16 +336,24 @@ class Studio:
         end = next((index for index, section in enumerate(offered) if section["id"] == data["last"]), None)
         if start is None or end is None or start > end or offered[start].get("book") != offered[end].get("book"):
             raise ValueError("Select a valid section range within one book.")
-        translation = TranslationConfig.from_file(self.translation_config)
-        evaluation = EvaluationConfig.from_file(self.evaluation_config)
-        writers = translation.resolve_models(["ministral", "gemma"])
-        judge, = evaluation.resolve_models(["qwen"])
-        if judge.model_name in {writer.model_name for writer in writers}:
-            raise ValueError("Configure an independent Qwen judge.")
+        translation, evaluation = self.settings.configs()
+        writers, judge = self.settings.resolve(self.settings.selection(translation, evaluation), translation, evaluation)
+        inventory = self.settings.inventory(translation, evaluation)
+        self.settings.validate_available(writers, judge, translation, evaluation, inventory)
+
+        def model_snapshot(model, endpoint):
+            installed = next(((name, digest) for name, digest in inventory[endpoint]["models"].items()
+                              if model_key(name) == model_key(model.model_name)), (model.model_name, None))
+            return {"alias": model.alias, "tag": installed[0], "digest": installed[1],
+                    "endpoint": public_endpoint(endpoint)}
+
         return self.jobs.start({
             "document": str(document.id), "target": target, "profile": data["profile"],
             "sections": offered[start:end + 1], "writers": [writer.alias for writer in writers], "judge": judge.alias,
-        })
+            "models": {"primary": model_snapshot(writers[0], translation.base_url),
+                       "alternate": model_snapshot(writers[1], translation.base_url),
+                       "judge": model_snapshot(judge, evaluation.base_url)},
+        }, translation, evaluation, writers, judge)
 
 class Handler(BaseHTTPRequestHandler):
     def _json(self, payload, status=200):
@@ -379,14 +365,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _local_request(self):
-        return self.headers.get("Host") in self.server.hosts and self.headers.get("Origin") in {
-            None, *(f"http://{host}" for host in self.server.hosts),
-        }
+    def _allowed_request(self):
+        host = self.headers.get("Host", "").lower()
+        origin = self.headers.get("Origin")
+        expected = self.server.origins.get(host)
+        if expected is None:
+            return False
+        if origin is None:
+            return self.command == "GET" or expected.startswith("http://")
+        return origin == expected
 
     def do_GET(self):
-        if not self._local_request():
-            return self._json({"error": "Use the local Studio address."}, 403)
+        if not self._allowed_request():
+            return self._json({"error": "Use an authorized Studio address."}, 403)
         name = urlsplit(self.path).path.removeprefix("/") or "index.html"
         if name not in ASSETS:
             return self._json({"error": "Resource not found."}, 404)
@@ -399,14 +390,18 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if not self._local_request() or self.headers.get_content_type() != "application/json":
-            return self._json({"error": "Use the local Studio interface."}, 403)
+        if not self._allowed_request() or self.headers.get_content_type() != "application/json":
+            return self._json({"error": "Use the Studio interface at an authorized address."}, 403)
         studio = self.server.studio
         routes = {
             "/api/catalog": studio.catalog, "/api/sections": studio.sections, "/api/import": studio.import_source,
             "/api/versions": studio.versions, "/api/review": studio.review, "/api/decide": studio.decide,
             "/api/finalize": studio.finalize, "/api/manuscript": studio.manuscript,
+            "/api/export-html": studio.export_html,
             "/api/glossary": studio.approve_glossary, "/api/start": studio.start_job,
+            "/api/settings": lambda _session, _data: studio.settings.view(),
+            "/api/settings-check": lambda _session, _data: studio.settings.view(check=True),
+            "/api/settings-save": lambda _session, data: studio.settings.save(data),
             "/api/progress": lambda _session, _data: studio.jobs.latest(),
             "/api/cancel": lambda _session, _data: studio.jobs.cancel(),
         }
@@ -420,7 +415,7 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError("Expected a JSON object.")
-            writes = route in {"/api/import", "/api/decide", "/api/finalize", "/api/glossary"}
+            writes = route in {"/api/import", "/api/decide", "/api/finalize", "/api/glossary", "/api/settings-save"}
             if writes:
                 with studio.writes, studio.sessions.begin() as session:
                     result = routes[route](session, data)
@@ -432,7 +427,30 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, SQLAlchemyError) as error:
             self.log_error("%s", error)
             return self._json({"error": "Studio could not access its local files or database. See the server log."}, 500)
+        if route == "/api/export-html":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", 'attachment; filename="translation-reader.zip"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(result)))
+            self.end_headers()
+            return self.wfile.write(result)
         return self._json(result)
+
+
+def trusted_https_origin(value):
+    error = argparse.ArgumentTypeError("Use an exact HTTPS origin such as https://studio.example:8765.")
+    try:
+        url = urlsplit(value)
+        port = url.port
+    except ValueError:
+        raise error from None
+    if (url.scheme != "https" or not url.hostname or url.username is not None
+            or url.password is not None or url.path not in {"", "/"} or "?" in value or "#" in value
+            or not re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", url.hostname)):
+        raise error
+    authority = url.hostname if port in {None, 443} else f"{url.hostname}:{port}"
+    return authority, f"https://{authority}"
 
 
 def main():
@@ -442,6 +460,8 @@ def main():
     parser.add_argument("--evaluation-config", type=Path, default=ROOT / "ai-translator-evaluation.toml")
     parser.add_argument("--runs", type=Path, default=ROOT / "reports" / "studio-runs")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--trusted-origin", type=trusted_https_origin, action="append", default=[],
+                        help="Exact HTTPS origin of a trusted reverse proxy. Studio still listens on loopback.")
     args = parser.parse_args()
     if not args.database.is_file():
         parser.error("Initialize the selected database with ai-translator db upgrade first.")
@@ -449,7 +469,8 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.studio = studio
         port = server.server_port
-        server.hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
+        server.origins = {host: f"http://{host}" for host in (f"localhost:{port}", f"127.0.0.1:{port}")}
+        server.origins.update(args.trusted_origin)
         print(f"Translation Studio listening at http://localhost:{port}/", flush=True)
         try:
             server.serve_forever()

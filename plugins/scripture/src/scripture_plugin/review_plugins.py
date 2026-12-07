@@ -20,10 +20,11 @@ class ChapterFlowEvaluator(BaseEvaluator):
 class ContextPreservationEvaluator(BaseEvaluator):
     def __init__(self):
         super().__init__(
-            plugin_id="scripture.context_preservation", version="1.0.0",
+            plugin_id="scripture.context_preservation", version="1.1.0",
             display_name="Scripture: Context Preservation",
             criteria=("Assess whether each verse preserves references and meaning established by surrounding "
-                      "verses in the supplied chapter. Flag lost antecedents, altered relationships, additions, or omissions."),
+                      "verses in the supplied chapter. For each verse, flag a fact stated only in a nearby "
+                      "verse as an addition. Flag lost antecedents, altered relationships, and omissions."),
         )
 
 

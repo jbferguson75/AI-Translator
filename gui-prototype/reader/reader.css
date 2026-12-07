@@ -1,0 +1,73 @@
+:root {
+  color-scheme: light;
+  --ink: #182d32;
+  --muted: #4a6165;
+  --line: #cfdcd9;
+  --paper: #fff;
+  --wash: #f1f6f4;
+  --accent: #15574e;
+  font-family: system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; color: var(--ink); background: var(--paper); }
+main { max-width: 55rem; margin: auto; padding: 2.5rem clamp(1rem, 4vw, 2.5rem) 3rem; }
+.comparing main { max-width: 76rem; }
+.reader-header { margin-bottom: 1.5rem; }
+.volume, .edition { font-size: .9rem; margin: .35rem 0; color: var(--muted); }
+h1 { font: 600 clamp(2rem, 6vw, 3.4rem)/1.1 Georgia, serif; letter-spacing: -.025em; margin: 0; }
+.title-page { border-bottom: 1px solid var(--line); padding: 1rem 0 1.6rem; }
+.title-page .edition { margin-top: .65rem; }
+.contents h2 { font: 600 1.5rem/1.2 Georgia, serif; margin: 0 0 1rem; }
+.contents-group { padding: 1rem 0; border-top: 1px solid var(--line); }
+.contents-group h3 { font-size: 1.05rem; margin: 0 0 .7rem; }
+.contents-group ul { display: flex; flex-wrap: wrap; gap: .45rem; list-style: none; padding: 0; margin: 0; }
+.contents-group a {
+  display: grid; place-items: center; min-width: 2.6rem; min-height: 2.6rem; padding: .35rem .75rem;
+  border: 1px solid var(--line); border-radius: .4rem; color: var(--accent); font-weight: 650;
+}
+.contents-group a:hover { background: var(--wash); }
+.contents-return { display: inline-block; color: var(--accent); font-weight: 650; font-size: .9rem; margin-bottom: .8rem; }
+.reader-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .7rem; }
+.reader-controls label { display: grid; gap: .3rem; font-size: .9rem; font-weight: 650; }
+.reader-controls select, #compare-toggle {
+  min-height: 2.7rem; border-radius: .45rem; padding: .5rem .7rem;
+  border: 1px solid #93aaa6; background-color: var(--paper); color: var(--ink); font: inherit;
+}
+.reader-controls select {
+  appearance: none; max-width: 100%;
+  padding-right: 2rem; background-repeat: no-repeat;
+  background-image: linear-gradient(45deg, transparent 50%, var(--ink) 50%),
+                    linear-gradient(135deg, var(--ink) 50%, transparent 50%);
+  background-position: right .85rem center, right .55rem center;
+  background-size: .3rem .3rem;
+}
+#compare-toggle { font-weight: 650; cursor: pointer; }
+#compare-toggle[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.chapter-links { display: flex; justify-content: space-between; gap: 1rem; margin: 1rem 0; }
+.chapter-link { color: var(--accent); font-weight: 650; font-size: .9rem; padding: .4rem 0; }
+.chapter-link:last-child { text-align: right; }
+.chapter-link small { display: block; font-size: .85rem; color: var(--muted); }
+.chapter-link[aria-disabled] { color: var(--muted); font-weight: 400; }
+.reader-hint { margin: 1.15rem 0 .6rem; color: var(--muted); font-size: .9rem; }
+.comparison-head { font-weight: 650; margin-top: 1.1rem; padding: 0 .7rem .5rem; }
+.comparing .reader-entry, .comparison-head { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; }
+.reader-entry { border-top: 1px solid var(--line); padding: .4rem 0; }
+.verse-toggle {
+  display: flex; align-items: baseline; gap: .7rem; width: 100%; text-align: left;
+  background: none; border: 0; border-radius: .4rem; color: inherit; padding: .6rem .7rem; cursor: pointer;
+}
+.verse-toggle:hover:enabled { background: var(--wash); }
+.verse-toggle:disabled { cursor: default; opacity: 1; }
+.verse-number { font: 650 .85rem/1.4 system-ui, sans-serif; color: var(--accent); min-width: 1.5ch; }
+.reading-text { font: 1.16rem/1.6 Georgia, serif; white-space: pre-wrap; margin: 0; overflow-wrap: anywhere; }
+.original { background: var(--wash); padding: .6rem .8rem .7rem; border-radius: .4rem; }
+.original-label { margin: 0 0 .15rem; font-size: .85rem; color: var(--muted); }
+.comparing .original-label { display: none; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-width: 42rem) {
+  .comparing .reader-entry { grid-template-columns: 1fr; gap: .4rem; }
+  .comparing .comparison-head { display: none; }
+  .comparing .original-label { display: block; }
+}

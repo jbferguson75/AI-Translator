@@ -118,11 +118,37 @@ Activate the virtual environment and initialize the database using the CLI steps
 2. **Review** opens the workflow’s selected candidate when one is available. Pick a saved version or an alternate to compare, then approve each verse or paragraph. Approval creates an auditable database decision. Finalize the section to place its approved snapshot in the manuscript.
 3. **Manuscript** combines finalized sections for one source and target. Export them as Markdown, or run the browser-based book and global wording comparisons on the finalized text.
 
+Use **Manuscript → Export HTML reader** to download a ZIP for the selected source and translation target. Extract the folder and open `index.html`, or upload its contents to a static host. The reader opens on a title and table of contents for the finalized sections. It displays one chapter at a time, and supports book and chapter menus, previous and next chapters, verse-by-verse original text, and a chapter-wide comparison. It works directly from a folder without a Studio connection.
+
+To export independently of the Studio server, run:
+
+```bash
+.venv/bin/python gui-prototype/static_reader.py --document DOCUMENT_UUID --target en-grade-4 --output reader.zip
+```
+
 Studio uses the local SQLite database and both TOML configuration files by default. Pass `--database`, `--translation-config`, or `--evaluation-config` to use a different workspace. Plain-text documents in the database are reviewed as paragraph chunks under **Whole text**. Book and global wording checks are separate from the CLI translation jobs.
 
 For scripture, Studio matches speaker voice notes from the source before drafting. The bundled notes cover Isaiah and King Benjamin. Add another speaker by name under `speakers` in `plugins/scripture/src/scripture_plugin/data/authors.json` with a `voice_profile` and optional `aliases`. Studio looks for attribution cues in the current and preceding source within the book. It applies notes only to the identified text, including speeches that continue across chapters. **Review** shows matched notes beside the draft and flags uncertain attributions. The existing author-voice evaluator checks those notes on the final draft.
 
+In **Settings**, use **Check connections** to see the configured Ollama endpoints and installed model tags. Select a primary writer, alternate writer, and independent judge, then save the selection for future Studio runs. Advanced options such as context windows and timeouts come from the TOML files. Each run records its selected tags, endpoints, and model digests where available, and saves the effective CLI configuration in its run directory.
+
 Use **Open demo workspace** to return to the simulated preview and any browser-only reviews made there.
+
+### Access Studio over Tailscale
+
+Keep Studio bound to loopback and use a private Tailscale Serve HTTPS proxy. Start Studio with the exact HTTPS address printed by Serve, including its external port if shown.
+
+```bash
+.venv/bin/python gui-prototype/server.py --trusted-origin https://YOUR-DEVICE.YOUR-TAILNET.ts.net:8765
+```
+
+On an Administrator PowerShell on the Windows host:
+
+```powershell
+& "$env:ProgramFiles\Tailscale\tailscale.exe" serve --bg --https=8765 http://127.0.0.1:8765
+```
+
+Studio has no separate sign-in. Use Tailscale access controls to limit who can reach the proxy. Read more in the [Tailscale Serve documentation](https://tailscale.com/docs/reference/tailscale-cli/serve).
 
 ## More documentation
 

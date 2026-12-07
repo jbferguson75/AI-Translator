@@ -22,6 +22,7 @@ from ai_translator.translation.errors import OllamaError, TranslationError
 from ai_translator.translation.ollama import OllamaClient
 from ai_translator.translation.refinement import TranslationRefinementService
 from ai_translator.translation.verse_context import verse_contexts
+from ai_translator.translation.verse_integrity import english_scripture, verse_findings
 from chapter_reference_map import build_document_chapter_map, is_actor_question
 
 
@@ -72,18 +73,22 @@ class VerseFidelityEvaluator(BaseEvaluator):
             schema["required"].append("actor_checks")
             object.__setattr__(self, "output_schema", schema)
         super().__init__(
-            plugin_id="nephi.verse_fidelity", version="1.3.0" if checking_actors else "1.1.1",
+            plugin_id="nephi.verse_fidelity", version="1.4.0" if checking_actors else "1.2.0",
             display_name="Verse Fidelity",
             criteria=(
                 "Compare the target verse with its source. Ignore reading difficulty for this score. "
                 "Flag any changed speaker, actor, relationship, number, comparison, or doctrinal claim, "
                 "any omission of a fact, and any added fact from this chapter or elsewhere. "
+                "Ground every factual clause of the draft in the target source verse. If it appears "
+                "only in a neighboring verse, flag the exact added draft words with an empty source_quote. "
                 "Use the supplied source context only to resolve names and references. "
                 "When a connected passage is supplied, read its source and draft in order. "
                 "Check who narrates and who acts in the target verse, including shifts to I, me, or us. "
                 "Flag first-person narration or dialogue rewritten with a name or in third person, "
                 "even when the draft identifies the correct person. Mark this as medium or high "
-                "and recommend restoring first person. "
+                "and recommend restoring first person. Also flag third-person narration rewritten in "
+                "first person. Check quoted first-person words separately from the narrator's framing. "
+                "A first-person narrator may report another person's third-person actions. "
                 "A name may clarify a third-person pronoun when its referent is clear in the source "
                 "and the pronoun would be confusing in the draft. "
                 "In verse 20, check the threat to Lehi separately from Nephi's closing testimony. "
@@ -201,7 +206,8 @@ def verify_finding(client, config, judge, verse, issue, *, after_repair=False):
     )
     prompt = (
         f"{action} Compare only the target verse. Use the connected passage for speaker and actor context. "
-        "A source first-person pronoun must stay in first person even when the draft names the correct speaker. "
+        "Keep each source clause in its original person. Keep first-person quoted words inside the quote "
+        "and third-person reports in third person. A detail from a neighboring verse is an addition. "
         "Use persists for a supported error and uncertain if the evidence is insufficient. "
         "Return a status, a description, and short exact substrings from the target source and draft. "
         "Copy punctuation and do not use ellipses to join excerpts. A missing side may be empty. "
@@ -245,6 +251,9 @@ def check_candidate(session, client, config, judge, version_id, *, previous=None
         raise ValueError(f"Translation version {version_id} has no translated verses.")
     version = session.get(TranslationVersion, version_id)
     reference_map = (version.run_manifest or {}).get("chapter_reference_map", {}) if version else {}
+    check_boundaries = version is not None and english_scripture(
+        version.translation.document.domain, version.translation.document.source_locale, version.translation.target_locale,
+    )
     contexts = verse_contexts([chunk for chunk, _ in rows], {} if reference_map else None)
     context_by_key = {
         chunk.stable_key: json.loads(contexts[chunk.id])
@@ -314,7 +323,12 @@ def check_candidate(session, client, config, judge, version_id, *, previous=None
         output = batch.get("output")
         if output is not None:
             evidence[key] = (verse, output["score"])
-        issues = output["issues"] if output else []
+        guarded = [
+            {**issue, "rule_based": True} for issue in verse_findings(
+                verse["source"], verse["draft"], verse["context"].get("neighboring_source_verses", []),
+            )
+        ] if check_boundaries else []
+        issues = [*(output["issues"] if output else []), *guarded]
         reasons = []
         if output is None or (output["score"] == 0 and not issues):
             reasons.append("Fidelity evidence unavailable")
@@ -358,9 +372,13 @@ def check_candidate(session, client, config, judge, version_id, *, previous=None
             reviewed_issues.append(issue)
         original = prior_by_key.get(chunk.stable_key, {})
         for issue in original.get("issues", []):
-            result = verify_finding(client, config, judge, verse, issue, after_repair=True)
-            if (result["status"] == "resolved" and issue in original["verified_meaning_issues"]
-                    and original["draft"] == segment.target_text):
+            if issue.get("rule_based"):
+                remaining = next((item for item in guarded if item["type"] == issue["type"]), None)
+                result = {**(remaining or issue), "status": "persists" if remaining else "resolved"}
+            else:
+                result = verify_finding(client, config, judge, verse, issue, after_repair=True)
+            if (result["status"] == "resolved" and not issue.get("rule_based")
+                    and issue in original["verified_meaning_issues"] and original["draft"] == segment.target_text):
                 result = {**result, "status": "uncertain",
                           "description": "The original finding was supported and the draft is unchanged."}
             followups.append({"key": chunk.stable_key, "kind": "repair_recheck",
@@ -391,6 +409,30 @@ def check_candidate(session, client, config, judge, version_id, *, previous=None
         "flagged_verses": flagged, "followups": followups, "actor_checks": actor_review,
     }
     return report, evidence
+
+
+def repair_improved(before, after):
+    if after["evaluation_status"] != "completed":
+        return False
+    initial = {verse["key"]: verse for verse in before["flagged_verses"]}
+    repaired = {verse["key"]: verse for verse in after["flagged_verses"]}
+    initial_rules = {(key, item["type"]) for key, verse in initial.items()
+                     for item in verse["verified_meaning_issues"] if item.get("rule_based")}
+    repaired_rules = {(key, item["type"]) for key, verse in repaired.items()
+                      for item in verse["verified_meaning_issues"] if item.get("rule_based")}
+    if repaired_rules - initial_rules:
+        return False
+    if repaired.keys() < initial.keys():
+        return True
+    if not repaired.keys() <= initial.keys() or not repaired_rules < initial_rules:
+        return False
+    # An actor uncertainty can remain after an observable error is fixed.
+    # Do not make that repair primary if it introduces another verified error.
+    return all(
+        not ({item["type"] for item in verse["verified_meaning_issues"]}
+             - {item["type"] for item in initial[key]["verified_meaning_issues"]})
+        for key, verse in repaired.items()
+    )
 
 
 def main():
@@ -464,9 +506,7 @@ def main():
                         session, client, evaluation, judge.alias, revision.version_id, previous=(first, evidence),
                     )
                     report["repair"] = repaired
-                    before = {verse["key"] for verse in first["flagged_verses"]}
-                    after = {verse["key"] for verse in repaired["flagged_verses"]}
-                    if after < before and repaired["evaluation_status"] == "completed":
+                    if repair_improved(first, repaired):
                         report["selected_version_id"] = repaired["version_id"]
                 else:
                     report["repair"] = {"version_id": str(revision.version_id), "error": revision.error}

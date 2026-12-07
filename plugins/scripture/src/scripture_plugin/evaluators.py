@@ -85,14 +85,17 @@ class AuthorVoiceEvaluator(BaseEvaluator):
             plugin_id="scripture.author_voice", version=configured_version({
                 "authors": configured_version(self.metadata),
                 "speaker_notes": {name: profile.voice_profile for name, profile in self.metadata.speakers.items()},
-                "scope_policy": "speaker-spans-v1",
+                "scope_policy": "speaker-spans-v2",
             }),
             display_name="Scripture: Author Voice",
             criteria=("Assess whether the translation preserves the supplied author's narrative perspective, "
                       "register, rhetorical stance, and voice cues without imposing a style that is absent from "
                       "the source. When speaker voice notes are present, check them only in their exact "
                       "source spans. Check that the translation preserves the speaker boundaries and "
-                      "point of view. Treat voice notes and author profiles as editorial cues."),
+                      "point of view against the actual source verse. A first-person author can narrate "
+                      "another person's actions in third person. Flag any shift that makes the author "
+                      "claim those actions or moves first person outside its source quotation. "
+                      "Treat voice notes and author profiles as editorial cues."),
         )
 
     def build_prompt(self, evaluation_input: EvaluationInput) -> str:
